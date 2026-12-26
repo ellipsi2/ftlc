@@ -993,6 +993,8 @@ void Parser::open_punned_fields(const StructDef* a, const StructDef* b) {
 }
 
 Expr* Parser::cast_full(Expr* e, Type* to, bool expl) {
+    if constexpr (target_os_windows)
+        if (Expr* r = ms_fn_cast(e, to)) return r;
     if (to->kind == TypeKind::Void && (e->ty == to || (e->ty->is_scalar() && e->kind != ExprKind::FuncRef)))
         return e->ty == to ? e : un(ExprKind::Cast, to, e);
     if (e->ty->bf_of && e->ty != to && same_type(e->ty, to)) [[unlikely]]

@@ -112,6 +112,7 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
     Type* vt = visible_func_type(f);
     if (fn_ && (no_odr_use_fn_ == fn_ || requires_fn_ == fn_) && !func_ids_.contains(f))
         return int_lit(-1, ptr(vt), loc);
+    if (target_os_windows && vt->ms_abi && !in_runtime()) return native_address(f, ptr(vt), loc);
     if (f->runtime && !in_runtime())
         if (StringView n = interner().name(f->name); n == "setjmp" || n == "sigsetjmp")
             fatal(loc, "taking the address of '{}' (to call it through a pointer) is not supported by FTLC yet: call "
@@ -997,7 +998,169 @@ Expr* Parser::call_dispatcher(Func* d, Expr* fp, Vec<Expr*> a, SrcLoc loc) {
     return c;
 }
 
+// A pointer to a Windows (ms_abi) function holds a code address: calling it goes through a thunk that passes the
+// arguments in Windows' convention. Its parameters and result must be numbers or pointers.
+Expr* Parser::ms_call(Expr* fp, Type* fty, Vec<Expr*>& args, SrcLoc loc, Expr* slot) {
+    if (args.size() < fty->params.size() || (args.size() > fty->params.size() && !fty->variadic))
+        fatal(loc, "too {} arguments to function of type '{}'", args.size() < fty->params.size() ? "few" : "many",
+              Types::display(fty));
+    auto word = [](const Type* t) { return t->kind == TypeKind::Void || (t->is_scalar() && t->size <= 8); };
+    auto reg_type = [](const Type* t) {
+        return t->size == 1 ? uchar_type : t->size == 2 ? ushort_type : t->size == 4 ? uint_type : ullong_type;
+    };
+    // Windows returns a struct of 1, 2, 4 or 8 bytes in RAX, and any other through a hidden first argument: the
+    // address of the caller's object.
+    // The result goes to slot (the address of the caller's object) when given, else to a temporary.
+    Type* rt = fty->base;
+    Var* result = nullptr;
+    Expr* set_slot = nullptr;
+    bool reg_result = false;
+    if (rt->is_class()) {
+        Type* ut = Types::unqual(rt);
+        if (slot) result = new_temp(ptr(ut), loc), set_slot = assign(var_ref(result, loc), cast(slot, ptr(ut)));
+        else result = new_temp(ut, loc);
+        reg_result = rt->size == 1 || rt->size == 2 || rt->size == 4 || rt->size == 8;
+    } else if (!word(rt)) {
+        fatal(loc, "FTLC does not support calling a Windows function that returns '{}': only numbers, pointers and "
+                   "structs", Types::display(rt));
+    }
+    auto result_addr = [&] { return slot ? var_ref(result, loc) : addr_of(var_ref(result, loc)); };
+    Vec<Type*> ps{ptr(void_type)};
+    Vec<Expr*> a{cast(decay(fp), ptr(void_type))};
+    if (result && !reg_result) ps.push_back(ptr(void_type)), a.push_back(cast(result_addr(), ptr(void_type)));
+    for (usize i = 0; i < args.size(); ++i) {
+        Expr* x = i < fty->params.size() ? convert_arg(args[i], fty->params[i]) : promote_vararg(decay(args[i]));
+        Type* pt = i < fty->params.size() ? fty->params[i] : x->ty;
+        if (pt->kind == TypeKind::Ref && pt->copy_in) {
+            // A struct parameter is declared as a reference to the caller's copy: pass the struct itself.
+            pt = pt->base;
+            x = un(ExprKind::Deref, Types::unqual(pt), x);
+        }
+        if (pt->kind == TypeKind::Ref) {
+            // A reference is passed as the address of its object.
+            ps.push_back(ptr(void_type));
+            a.push_back(un(ExprKind::Cast, ps.back(), x));
+            continue;
+        }
+        if (pt->is_class()) {
+            // Windows passes a struct of 1, 2, 4 or 8 bytes in a register, and any other by the address of a copy.
+            Var* t = new_temp(Types::unqual(pt), args[i]->loc);
+            Expr* init = assign(var_ref(t, args[i]->loc), x);
+            Expr* p = addr_of(var_ref(t, args[i]->loc));
+            bool reg = pt->size == 1 || pt->size == 2 || pt->size == 4 || pt->size == 8;
+            Type* it = reg_type(pt);
+            ps.push_back(reg ? it : ptr(void_type));
+            a.push_back(comma(init, reg ? un(ExprKind::Deref, it, un(ExprKind::Cast, ptr(it), p)) : un(ExprKind::Cast, ps.back(), p)));
+            continue;
+        }
+        if (!word(pt) || pt->kind == TypeKind::Void)
+            fatal(args[i]->loc, "FTLC does not support passing '{}' to a Windows function: only numbers and pointers",
+                  Types::display(pt));
+        ps.push_back(Types::unqual(pt));
+        a.push_back(cast(x, ps.back()));
+    }
+    Type* ct = !result ? fty->base : reg_result ? reg_type(rt) : ptr(void_type);
+    String key = type_key(func(ct, ps, false));
+    Func*& f = ms_callers_[key];
+    if (!f) {
+        f = internal_func(interner().intern("__ftl_ms_call." + std::to_string(ms_callers_.size())), ct, ps);
+        prog_.host_names[f] = {interner().intern("*") + 1, 0, 0};
+    }
+    Expr* c = call(f, std::move(a), loc);
+    if (!result) return c;
+    Expr* r = slot ? un(ExprKind::Deref, Types::unqual(rt), var_ref(result, loc)) : var_ref(result, loc);
+    if (reg_result) {
+        Type* it = reg_type(rt);
+        c = assign(un(ExprKind::Deref, it, un(ExprKind::Cast, ptr(it), result_addr())), c);
+    }
+    return comma(comma(set_slot, c), r);
+}
+
+// A call to a Windows import that takes a reference, a struct or variable arguments, or returns a struct, goes
+// through its address, so that ms_call passes them as Windows does; nullptr for other calls.
+Expr* Parser::ms_import_call(Func* f, Vec<Expr*>& args, SrcLoc loc) {
+    if (in_runtime() || f->body) return nullptr;
+    auto it = prog_.host_names.find(f);
+    if (it == prog_.host_names.end() || (!it->second[0] && !it->second[1])) return nullptr;
+    if (interner().name(it->second[0] - 1) == "*") return nullptr;
+    bool adapt = f->ty->variadic || f->ty->base->is_class();
+    for (Type* p : f->ty->params) adapt |= p->kind == TypeKind::Ref || p->is_class();
+    if (!adapt) return nullptr;
+    // A function declared to return a struct takes the address of the caller's object as its first parameter, which
+    // a function pointer's type leaves out.
+    bool sret = f->ty->base->is_aggregate() && !f->ty->params.empty() && !args.empty();
+    Vec<Type*> ps(f->ty->params.begin() + sret, f->ty->params.end());
+    Type* fty = func(f->ty->base, ps, f->ty->variadic);
+    fty->ms_abi = true;
+    Expr* slot = sret ? args[0] : nullptr;
+    Vec<Expr*> rest(args.begin() + sret, args.end());
+    return ms_call(native_address(f, ptr(fty), loc), fty, rest, loc, slot);
+}
+
+// The code address of f for Windows to call: f's own address when Windows defines it (an import), else a thunk that
+// takes Windows' convention and calls f (exported from the executable under a made-up name).
+Expr* Parser::native_address(Func* f, Type* to, SrcLoc loc) {
+    f = same_entity(f);
+    if (f->cls && !f->is_static)
+        fatal(loc, "a member function '{}' has no address Windows can call: make it static",
+              String(interner().name(f->name)));
+    Func*& g = native_getters_[f];
+    if (!g) {
+        static u32 count = 0;
+        String n = std::to_string(++count);
+        g = internal_func(interner().intern("__ftl_native_address." + n), ptr(void_type), {});
+        prog_.native_addrs.push_back({g, f});
+        Array<u32, 3>& names = prog_.host_names[f];
+        if (!names[0] && !names[1] && !names[2]) names[2] = interner().intern("__ftl_callback." + n) + 1;
+        if (std::ranges::find(prog_.roots, f) == prog_.roots.end()) prog_.roots.push_back(f);
+        use(f);
+        // A function pointer Windows passes to f holds a native address: calls through it go to Windows' convention.
+        if (names[2])
+            for (Type* p : f->ty->params)
+                if (p->kind == TypeKind::Ptr && !p->mem_of && p->base && p->base->kind == TypeKind::Func && !p->base->ms_abi)
+                    fp_raw_.insert(sig_key(p->base));
+        use(runtime_func("__ftl_thread_create"));
+    }
+    return un(ExprKind::Cast, to, call(g, {}, loc));
+}
+
+// Conversions to and from pointers to Windows (ms_abi) functions; nullptr when e converts as usual.
+Expr* Parser::ms_fn_cast(Expr* e, Type* to) {
+    auto fn_ptr = [](const Type* t) {
+        return t->kind == TypeKind::Ptr && !t->mem_of && t->base && t->base->kind == TypeKind::Func;
+    };
+    auto ms_ptr = [&](const Type* t) { return fn_ptr(t) && t->base->ms_abi; };
+    if (in_runtime() || (!ms_ptr(to) && !ms_ptr(e->ty))) return nullptr;
+    if (ms_ptr(to)) {
+        if (e->kind == ExprKind::FuncRef) {
+            Func* f = target_overload(e, to->base);
+            return native_address(f ? f : e->fn, to, e->loc);
+        }
+        if (ms_ptr(e->ty)) return e->ty == to ? e : un(ExprKind::Cast, to, e);
+        if (fn_ptr(e->ty)) {
+            const Expr* v = e;
+            while (v->kind == ExprKind::Cast) v = v->a;
+            if (Func* f = v->kind == ExprKind::Int && v->ival > 0 ? func_of_id(v->ival) : nullptr)
+                return native_address(f, to, e->loc);
+            // A value known only at run time: a converter maps each function of its signature whose address is
+            // taken to that function's native address (see build_native_ofs).
+            String sk = sig_key(e->ty->base);
+            auto [it, fresh] = native_ofs_.try_emplace(sk);
+            if (fresh)
+                it->second.fn = internal_func(interner().intern("__ftl_native_of<" + sk + ">"), ptr(void_type), {long_type});
+            return un(ExprKind::Cast, to, call(it->second.fn, {cast(e, long_type)}, e->loc));
+        }
+        return nullptr;
+    }
+    if (fn_ptr(to)) {
+        fp_raw_.insert(sig_key(to->base));
+        return un(ExprKind::Cast, to, e);
+    }
+    return nullptr;
+}
+
 Expr* Parser::call_through_pointer(Expr* fp, Type* fty, Vec<Expr*>& args, SrcLoc loc) {
+    if (target_os_windows && fty->ms_abi && !in_runtime()) return ms_call(fp, fty, args, loc);
     if (!cxx() && fty->params.empty() && !fty->variadic && !args.empty() && !fty->noproto && !in_runtime())
         fatal(loc, "too many arguments to function");
     if (!cxx() && fty->params.empty() && !fty->variadic && !args.empty() && !fty->base->is_aggregate()) {
@@ -2001,6 +2164,41 @@ bool Parser::build_fn_dispatchers() {
                 expr_stmt(cast(lib_call(HookId::lib_throw_bad_function_call, {}, loc), void_type), loc)
             );
         no_function(outer);
+        d->body = outer;
+    }
+    if constexpr (target_os_windows) changed |= build_native_ofs();
+    return changed;
+}
+
+// The body of each converter from an FTLC function pointer to a native address: a switch over the functions of its
+// signature whose address is taken. Any other value (null, or an address Windows gave) passes through.
+bool Parser::build_native_ofs() {
+    bool changed = false;
+    for (auto& [sk, info] : native_ofs_) {
+        Vec<Func*> fns;
+        if (auto it = addr_taken_.find(sk); it != addr_taken_.end())
+            for (Func* f : it->second)
+                if ((!f->cls || f->is_static) && func_ids_.contains(f)) fns.push_back(f);
+        if (info.built == fns.size()) continue;
+        info.built = fns.size();
+        changed = true;
+        Func* d = info.fn;
+        SrcLoc loc{};
+        Override in_d(fn_, d);
+        d->locals.resize(d->params.size());
+        Stmt* sw = mk_stmt(StmtKind::Switch, loc);
+        sw->expr = var_node(d->params[0], long_type, loc);
+        Stmt* body = mk_stmt(StmtKind::Block, loc);
+        for (Func* f : fns) {
+            Stmt* cs = mk_stmt(StmtKind::Case, loc);
+            cs->case_value = func_ids_[f];
+            sw->list().push_back(cs);
+            body->list().push_back(cs);
+            body->list().push_back(return_of(native_address(f, ptr(void_type), loc), loc));
+        }
+        sw->body = body;
+        Stmt* outer = block_of({sw}, loc);
+        outer->list().push_back(return_of(cast(var_node(d->params[0], long_type, loc), ptr(void_type)), loc));
         d->body = outer;
     }
     return changed;

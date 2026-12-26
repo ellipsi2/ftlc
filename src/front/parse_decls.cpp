@@ -3745,6 +3745,7 @@ Type* Parser::declarator(Type* base, u32* name, Vec<Var*>* params, bool direct_i
     };
     if (is(Tok::LParen) && in_decl_ns()) {
         if (name && !*name && !param) fatal(peek().loc(), "expected a declarator name");
+        bool ms_abi = target_os_windows && (peek().suffix & SufMsAbi);
         next();
         trailing_ret_ = false;
         bool defer_nx = exchange(nx_defer_ok_, false);
@@ -4305,6 +4306,7 @@ Type* Parser::declarator(Type* base, u32* name, Vec<Var*>* params, bool direct_i
         Type* ft = func(ret, std::move(ptys), variadic);
         if (ret == auto_ref_ret_) ft->rref = exchange(trailing_auto_rref_, false);
         ft->nx = nx;
+        ft->ms_abi = ms_abi;
         if (defer_nx && nx_defer_at_) nx_defer_ty_ = ft;
         ft->fn_const = cxx() && last_const_qual_;
         ft->fn_vol = cxx() && last_vol_qual_;
@@ -4807,6 +4809,11 @@ bool Parser::defer_prelude_function() {
 }
 
 void Parser::declare_pending(u32 sym, int demand) {
+    if (target_os_windows && !in_runtime() && lx_.host_import_syms.contains(sym)) {
+        // A host import of this name (winsock2.h's socket): the library's function stays out.
+        if (decl_pending_[sym]) decl_pending_[sym] = 0, --decl_open_;
+        return;
+    }
     u8 how = decl_pending_[sym];
     if (demand == 0 || (demand == 1 && lib_prefix_ && !(how & 4))) how &= 1;
     how &= 3;
@@ -5551,7 +5558,9 @@ void Parser::top_level() {
         }
         if (unit_langs_) {
             extern_c_ = c_link;
-            toks_[--pos_].kind = Tok::KwExtern;
+            if (!is(Tok::KwTypedef) && !is(Tok::KwTemplate) && !is(Tok::KwUsing) && !is(Tok::KwNamespace)
+                && !is(Tok::KwExtern))
+                toks_[--pos_].kind = Tok::KwExtern;
             top_level();
             extern_c_ = saved;
             return;

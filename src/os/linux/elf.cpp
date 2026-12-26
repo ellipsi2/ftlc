@@ -2,6 +2,9 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 #include "backend/backend.h"
+#if defined(FTL_OS_WINDOWS)
+#include "os/windows/rsrc.h"
+#endif
 
 namespace Ftl::Backend {
 

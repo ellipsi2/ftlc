@@ -521,6 +521,78 @@ static void insert_alignas(
     insert_at_decl_start(t, from, w, marker_call(at, sym_alignas, arg, true), prefix, before, param);
 }
 
+// Marks the '(' of the parameter list that a calling-convention attribute (ms_abi, __stdcall ...) applies to, with
+// t[i] the first token after the attribute and t[from, w) the declaration's tokens before it: the next '(' of the
+// declarator (`R __stdcall f(...)`), the list after the group the attribute opens (`R (__stdcall *p)(...)`), or the
+// list it follows (`R f(...) __attribute__((ms_abi))`).
+static void mark_ms_abi(Vec<Token>& t, usize from, usize w, usize i) {
+    static const u32 attr = interner().intern("__attribute__"), attr2 = interner().intern("__attribute"),
+                     op = interner().intern("operator");
+    auto is_attr = [&](usize k) {
+        return k + 1 < t.size() && t[k].kind == Tok::Ident && (t[k].sym == attr || t[k].sym == attr2)
+            && t[k + 1].kind == Tok::LParen;
+    };
+    auto past_group = [&](usize k) {
+        for (int d = 0; k < t.size() && t[k].kind != Tok::Eof; ++k)
+            if (t[k].kind == Tok::LParen || t[k].kind == Tok::LBrack) ++d;
+            else if ((t[k].kind == Tok::RParen || t[k].kind == Tok::RBrack) && --d == 0) return k + 1;
+        return k;
+    };
+    for (usize k = i, d = 0; k < t.size() && t[k].kind != Tok::Eof;) {
+        Tok kd = t[k].kind;
+        if (is_attr(k)) k = past_group(k + 1);
+        else if (kd == Tok::LBrack && k + 1 < t.size() && t[k + 1].kind == Tok::LBrack) k = past_group(k);
+        else if (kd == Tok::Ident && t[k].sym == op && k + 2 < t.size() && t[k + 1].kind == Tok::LParen
+                 && t[k + 2].kind == Tok::RParen)
+            k += 3;
+        else if (kd == Tok::LParen && d == 0) {
+            t[k].suffix |= SufMsAbi;
+            return;
+        } else if (kd == Tok::LParen) {
+            ++d, ++k;
+        } else if (kd == Tok::RParen && d == 0) {
+            for (++k; is_attr(k);) k = past_group(k + 1);
+            if (k < t.size() && t[k].kind == Tok::LParen) t[k].suffix |= SufMsAbi;
+            return;
+        } else if (kd == Tok::RParen) {
+            --d, ++k;
+        } else if (d == 0 && (kd == Tok::Semi || kd == Tok::LBrace || kd == Tok::RBrace || kd == Tok::Comma
+                              || kd == Tok::Assign)) {
+            break;
+        } else {
+            ++k;
+        }
+    }
+    if (w > from && t[w - 1].kind == Tok::RParen)
+        for (usize k = w, d = 0; k-- > from;)
+            if (t[k].kind == Tok::RParen) ++d;
+            else if (t[k].kind == Tok::LParen && --d == 0) {
+                t[k].suffix |= SufMsAbi;
+                return;
+            }
+}
+
+// The name a declaration starting at t[i] declares as a function: the first identifier followed by '(' outside
+// parentheses, skipping __attribute__((...)); 0 when none comes before ';', '{' or '='.
+static u32 declared_function_name(const Vec<Token>& t, usize i) {
+    static const u32 sym_attr = interner().intern("__attribute__"), sym_attr2 = interner().intern("__attribute");
+    for (int d = 0; i + 1 < t.size(); ++i) {
+        Tok k = t[i].kind;
+        if (k == Tok::Ident && (t[i].sym == sym_attr || t[i].sym == sym_attr2) && t[i + 1].kind == Tok::LParen) {
+            int pd = 0;
+            for (++i; i < t.size(); ++i) {
+                if (t[i].kind == Tok::LParen) ++pd;
+                else if (t[i].kind == Tok::RParen && --pd == 0) break;
+            }
+            continue;
+        }
+        if (d == 0 && (k == Tok::Semi || k == Tok::LBrace || k == Tok::Assign)) return 0;
+        if (d == 0 && k == Tok::Ident && t[i + 1].kind == Tok::LParen) return t[i].sym;
+        d += k == Tok::LParen || k == Tok::LBrack ? 1 : k == Tok::RParen || k == Tok::RBrack ? -1 : 0;
+    }
+    return 0;
+}
+
 static void strip_attributes(LexResult& lx, usize from, bool cxx) {
     Vec<Token>& t = lx.tokens;
     strip_recs = &lx.attrs;
@@ -859,6 +931,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             u32 alias_of = 0, section = 0;
             u32 host[3] = {};
             u32 init_prio = 0;
+            bool ms_abi = false;
             int d = 0;
             do {
                 if (t[i].kind == Tok::LParen) ++d;
@@ -909,7 +982,10 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 } else if (d == 2 && t[i].kind == Tok::Ident) {
                     StringView a = attr_plain_name(interner().name(t[i].sym));
                     if (a == "hardbool") fatal_unsupported(t[i].loc(), Unsupported::hardbool);
-                    if (a == "ms_abi") fatal_unsupported(t[i].loc(), Unsupported::ms_abi);
+                    if (a == "ms_abi" || a == "__ms_abi__") {
+                        if constexpr (!target_os_windows) fatal_unsupported(t[i].loc(), Unsupported::ms_abi);
+                        ms_abi = true;
+                    }
                     if (a == "scalar_storage_order") fatal_unsupported(t[i].loc(), Unsupported::scalar_storage_order);
                     if (a == "strub") fatal_unsupported(t[i].loc(), Unsupported::strub);
                     if (i + 2 < t.size() && t[i + 2].kind == Tok::StrLit && (a == "alias" || a == "section"))
@@ -939,6 +1015,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 }
                 ++i;
             } while (i < t.size() && t[i].kind != Tok::Eof && (d > 0 || t[i - 1].kind != Tok::RParen));
+            if (ms_abi) mark_ms_abi(t, from, w, i);
             bool class_head = is_class_head();
             LexResult::AttrRec rec{.fn = fattrs,
                                    .init_prio = init_prio, .alias = alias_of, .section = section, .format = format,
@@ -1029,6 +1106,9 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 lx.attrs.push_back(rec);
                 lx.sections |= rec.section != 0;
                 if (host[0] || host[1] || host[2]) lx.host_attrs.push_back({rec.at, {host[0], host[1], host[2]}});
+                if (host[0] || host[1])
+                    if (u32 s = declared_function_name(t, i) ? declared_function_name(t, i) : declared_function_name(t, from))
+                        lx.host_import_syms.insert(s);
             }
             continue;
         }
@@ -1171,6 +1251,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 String msg;
                 u32 alias_of = 0, section = 0;
                 u32 host[3] = {};
+                bool ms_abi = false;
                 for (usize k = i + 2; k < j; ++k) {
                     if (t[k].kind == Tok::KwConst && (k == i + 2 || t[k - 1].kind == Tok::ColonColon))
                         fattrs |= FnAttr::Const;
@@ -1181,7 +1262,10 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                         fatal(t[k].loc(), "'[[{}: ...]]' is not a C++ contract: write '{}(...)'", String(a), a == "assert" ? "contract_assert" : String(a));
                     lx.may_alias |= is_may_alias(sym);
                     if (sym == sym_ai || sym == sym_ai2) fattrs |= FnAttr::AlwaysInline;
-                    if (a == "ms_abi") fatal_unsupported(t[k].loc(), Unsupported::ms_abi);
+                    if (a == "ms_abi") {
+                        if constexpr (!target_os_windows) fatal_unsupported(t[k].loc(), Unsupported::ms_abi);
+                        ms_abi = true;
+                    }
                     nua |= sym == sym_nua;
                     if (a == "deprecated") fattrs |= FnAttr::Deprecated;
                     if (k + 2 < j && t[k + 2].kind == Tok::StrLit) {
@@ -1274,6 +1358,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     }
                 }
                 i = j + 2;
+                if (ms_abi) mark_ms_abi(t, from, w, i);
                 if (aligned) place_aligned(t[i - 1], align_arg, false, i, rec.align);
                 if (rec.fn || rec.isa || rec.align || rec.init_prio || rec.alias || rec.section || init_fn[0] || init_fn[1]
                     || host[0] || host[1] || host[2]) {
@@ -1281,6 +1366,9 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     lx.attrs.push_back(rec);
                     lx.sections |= rec.section != 0;
                     if (host[0] || host[1] || host[2]) lx.host_attrs.push_back({rec.at, {host[0], host[1], host[2]}});
+                if (host[0] || host[1])
+                    if (u32 s = declared_function_name(t, i) ? declared_function_name(t, i) : declared_function_name(t, from))
+                        lx.host_import_syms.insert(s);
                 }
                 if (ls && i < t.size()) t[i].line_start = true;
                 if (!kept.empty()) i += flush_kept(i, false);

@@ -1458,6 +1458,9 @@ struct Preprocessor {
         text_macros("__VERSION__ \"ftlc\"\n");
         for (const char* text : {gnu_type_macros, gnu_compiler_macros, arch_macros, os_macros, gnu_float_macros})
             text_macros(text);
+#if defined(FTL_OS_WINDOWS)
+        fn_macros(os_fn_macros);
+#endif
         text_macros(gnu_double_c(lex_options.cxx));
         text_macros(gnu_float_c());
         macros.ldbl = ldbl_kind(), text_macros(macros.ldbl == 1 ? gnu_ldbl_x87 : gnu_ldbl_double());

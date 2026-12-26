@@ -5,8 +5,9 @@
 // Each function is imported from its DLL by name (import_module / import_name), so no import library is needed.
 // LONG, DWORD and the other 32-bit Windows types are int-sized, as in the Windows SDK; long stays 8 bytes.
 // WCHAR is 16 bits: write wide text as u"..." or TEXT("..."), not L"..." (wchar_t is 4 bytes here).
-// Windows cannot call a function of FTLC's through a function pointer: to pass a callback (a window procedure,
-// a thread routine, an enumeration callback), define it with FTL_WINAPI_CALLBACK and pass FTL_WINAPI_ADDRESS(name).
+// WINAPI, CALLBACK and __stdcall name Windows' calling convention (ms_abi): a pointer to such a function holds a code
+// address, so a callback defined CALLBACK (a window procedure, a thread routine, an enumeration callback) can be
+// passed to Windows by name, and an address from GetProcAddress or a COM vtable is called through such a pointer.
 #ifndef _WINDOWS_
 #define _WINDOWS_
 #define _WINDOWS_H
@@ -15,17 +16,23 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <__ftl_msvcrt.h>
+#include <sal.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define WINAPI
-#define WINAPIV
-#define APIENTRY
-#define CALLBACK
-#define PASCAL
-#define NTAPI
+#define WINAPI __stdcall
+#define WINAPIV __cdecl
+#define APIENTRY WINAPI
+#define CALLBACK __stdcall
+#define PASCAL __stdcall
+#define NTAPI __stdcall
+#define STDMETHODCALLTYPE __stdcall
+#define STDMETHODVCALLTYPE __cdecl
+#define STDAPICALLTYPE __stdcall
+#define STDAPIVCALLTYPE __cdecl
 #define WINBASEAPI
 #define WINUSERAPI
 #define WINGDIAPI
@@ -33,25 +40,27 @@ extern "C" {
 #define SHSTDAPI
 #define DECLSPEC_IMPORT
 #define DECLSPEC_NORETURN __attribute__((noreturn))
-#ifndef __stdcall
-#define __stdcall
-#endif
-#ifndef __cdecl
-#define __cdecl
-#endif
-#ifndef _stdcall
-#define _stdcall
-#endif
-#ifndef _cdecl
-#define _cdecl
-#endif
-#ifndef __declspec
-#define __declspec(x)
-#endif
-#ifndef __forceinline
-#define __forceinline inline __attribute__((always_inline))
-#endif
 #define CONST const
+#define FAR
+#define NEAR
+#define WSAAPI WINAPI
+#ifndef EXTERN_C
+#ifdef __cplusplus
+#define EXTERN_C extern "C"
+#else
+#define EXTERN_C extern
+#endif
+#endif
+#define UNALIGNED
+#define UNALIGNED64
+#define POINTER_32
+#define POINTER_64
+#define POINTER_SIGNED
+#define POINTER_UNSIGNED
+#define SPOINTER_32
+#define UPOINTER_32
+#define DECLSPEC_ALIGN(x) __attribute__((aligned(x)))
+#define DECLSPEC_NOINITALL
 #define VOID void
 #define IN
 #define OUT
@@ -78,6 +87,10 @@ typedef unsigned short WORD, *PWORD, *LPWORD, USHORT, *PUSHORT, ATOM, LANGID;
 typedef int INT, *PINT, *LPINT, LONG, *PLONG, *LPLONG, INT32, LONG32, HRESULT, NTSTATUS;
 typedef unsigned int UINT, *PUINT, *LPUINT, ULONG, *PULONG, DWORD, *PDWORD, *LPDWORD, UINT32, ULONG32, DWORD32;
 typedef float FLOAT, *PFLOAT;
+typedef signed char INT8, *PINT8;
+typedef unsigned char UINT8, *PUINT8;
+typedef short INT16, *PINT16;
+typedef unsigned short UINT16, *PUINT16;
 typedef long long LONGLONG, *PLONGLONG, INT64, LONG64, *PLONG64, LONG_PTR, *PLONG_PTR, INT_PTR, *PINT_PTR, SSIZE_T;
 typedef unsigned long long ULONGLONG, *PULONGLONG, UINT64, ULONG64, DWORD64, *PDWORD64, DWORDLONG, ULONG_PTR,
     *PULONG_PTR, UINT_PTR, *PUINT_PTR, DWORD_PTR, *PDWORD_PTR, SIZE_T, *PSIZE_T;
@@ -133,15 +146,15 @@ typedef WORD* LPATOM;
 typedef DWORD ACCESS_MASK, REGSAM;
 typedef LONG LSTATUS;
 
-typedef INT_PTR (*FARPROC)(void);
-typedef INT_PTR (*NEARPROC)(void);
-typedef INT_PTR (*PROC)(void);
-typedef LRESULT (*WNDPROC)(HWND, UINT, WPARAM, LPARAM);
-typedef DWORD (*LPTHREAD_START_ROUTINE)(LPVOID);
+typedef INT_PTR (WINAPI* FARPROC)(void);
+typedef INT_PTR (WINAPI* NEARPROC)(void);
+typedef INT_PTR (WINAPI* PROC)(void);
+typedef LRESULT (CALLBACK* WNDPROC)(HWND, UINT, WPARAM, LPARAM);
+typedef DWORD (WINAPI* LPTHREAD_START_ROUTINE)(LPVOID);
 typedef LPTHREAD_START_ROUTINE PTHREAD_START_ROUTINE;
-typedef BOOL (*WNDENUMPROC)(HWND, LPARAM);
-typedef void (*TIMERPROC)(HWND, UINT, UINT_PTR, DWORD);
-typedef BOOL (*PHANDLER_ROUTINE)(DWORD);
+typedef BOOL (CALLBACK* WNDENUMPROC)(HWND, LPARAM);
+typedef void (CALLBACK* TIMERPROC)(HWND, UINT, UINT_PTR, DWORD);
+typedef BOOL (WINAPI* PHANDLER_ROUTINE)(DWORD);
 
 #ifndef TRUE
 #define TRUE 1
@@ -220,6 +233,7 @@ typedef BOOL (*PHANDLER_ROUTINE)(DWORD);
 #define ERROR_MOD_NOT_FOUND 126L
 #define ERROR_PROC_NOT_FOUND 127L
 #define ERROR_ALREADY_EXISTS 183L
+#define ERROR_PIPE_BUSY 231L
 #define ERROR_ENVVAR_NOT_FOUND 203L
 #define ERROR_MORE_DATA 234L
 #define ERROR_NO_MORE_ITEMS 259L
@@ -510,13 +524,8 @@ __FTL_K32(CreateProcessW) BOOL CreateProcessW(LPCWSTR lpApplicationName, LPWSTR 
     LPPROCESS_INFORMATION lpProcessInformation);
 __FTL_K32(GetStartupInfoA) void GetStartupInfoA(LPSTARTUPINFOA lpStartupInfo);
 __FTL_K32(GetStartupInfoW) void GetStartupInfoW(LPSTARTUPINFOW lpStartupInfo);
-__FTL_K32(CreateThread) HANDLE __ftl_win_CreateThread(LPSECURITY_ATTRIBUTES lpThreadAttributes, SIZE_T dwStackSize,
-    void* lpStartAddress, LPVOID lpParameter, DWORD dwCreationFlags, LPDWORD lpThreadId);
-// lpStartAddress must be FTL_WINAPI_ADDRESS(name) of a routine defined with FTL_WINAPI_CALLBACK(name).
-static inline HANDLE CreateThread(LPSECURITY_ATTRIBUTES lpThreadAttributes, SIZE_T dwStackSize, void* lpStartAddress,
-    LPVOID lpParameter, DWORD dwCreationFlags, LPDWORD lpThreadId) {
-  return __ftl_win_CreateThread(lpThreadAttributes, dwStackSize, lpStartAddress, lpParameter, dwCreationFlags, lpThreadId);
-}
+__FTL_K32(CreateThread) HANDLE CreateThread(LPSECURITY_ATTRIBUTES lpThreadAttributes, SIZE_T dwStackSize,
+    LPTHREAD_START_ROUTINE lpStartAddress, LPVOID lpParameter, DWORD dwCreationFlags, LPDWORD lpThreadId);
 __FTL_K32(ExitThread) DECLSPEC_NORETURN void ExitThread(DWORD dwExitCode);
 __FTL_K32(GetExitCodeThread) BOOL GetExitCodeThread(HANDLE hThread, LPDWORD lpExitCode);
 __FTL_K32(ResumeThread) DWORD ResumeThread(HANDLE hThread);
@@ -664,7 +673,7 @@ __FTL_K32(LoadLibraryW) HMODULE LoadLibraryW(LPCWSTR lpLibFileName);
 __FTL_K32(LoadLibraryExA) HMODULE LoadLibraryExA(LPCSTR lpLibFileName, HANDLE hFile, DWORD dwFlags);
 __FTL_K32(LoadLibraryExW) HMODULE LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags);
 __FTL_K32(FreeLibrary) BOOL FreeLibrary(HMODULE hLibModule);
-// The result is an address in Windows' calling convention: call it through a FTL_WINAPI_CALLER, not directly.
+// The result is an address in Windows' calling convention: convert it to a WINAPI function pointer type and call it.
 __FTL_K32(GetProcAddress) FARPROC GetProcAddress(HMODULE hModule, LPCSTR lpProcName);
 
 // KERNEL32: files and directories.
@@ -740,6 +749,11 @@ __FTL_K32(CreatePipe) BOOL CreatePipe(PHANDLE hReadPipe, PHANDLE hWritePipe, LPS
     DWORD nSize);
 __FTL_K32(PeekNamedPipe) BOOL PeekNamedPipe(HANDLE hNamedPipe, LPVOID lpBuffer, DWORD nBufferSize,
     LPDWORD lpBytesRead, LPDWORD lpTotalBytesAvail, LPDWORD lpBytesLeftThisMessage);
+#define NMPWAIT_WAIT_FOREVER 0xffffffff
+#define NMPWAIT_NOWAIT 0x00000001
+#define NMPWAIT_USE_DEFAULT_WAIT 0x00000000
+__FTL_K32(WaitNamedPipeA) BOOL WaitNamedPipeA(LPCSTR lpNamedPipeName, DWORD nTimeOut);
+__FTL_K32(WaitNamedPipeW) BOOL WaitNamedPipeW(LPCWSTR lpNamedPipeName, DWORD nTimeOut);
 __FTL_K32(GetOverlappedResult) BOOL GetOverlappedResult(HANDLE hFile, LPOVERLAPPED lpOverlapped,
     LPDWORD lpNumberOfBytesTransferred, BOOL bWait);
 __FTL_K32(CancelIo) BOOL CancelIo(HANDLE hFile);
@@ -810,11 +824,7 @@ __FTL_K32(GetConsoleCursorInfo) BOOL GetConsoleCursorInfo(HANDLE hConsoleOutput,
 __FTL_K32(SetConsoleCursorInfo) BOOL SetConsoleCursorInfo(HANDLE hConsoleOutput,
     const CONSOLE_CURSOR_INFO* lpConsoleCursorInfo);
 __FTL_K32(FlushConsoleInputBuffer) BOOL FlushConsoleInputBuffer(HANDLE hConsoleInput);
-__FTL_K32(SetConsoleCtrlHandler) BOOL __ftl_win_SetConsoleCtrlHandler(void* HandlerRoutine, BOOL Add);
-// HandlerRoutine must be FTL_WINAPI_ADDRESS(name) of a routine defined with FTL_WINAPI_CALLBACK(name), or NULL.
-static inline BOOL SetConsoleCtrlHandler(void* HandlerRoutine, BOOL Add) {
-  return __ftl_win_SetConsoleCtrlHandler(HandlerRoutine, Add);
-}
+__FTL_K32(SetConsoleCtrlHandler) BOOL SetConsoleCtrlHandler(PHANDLER_ROUTINE HandlerRoutine, BOOL Add);
 
 // KERNEL32: text.
 __FTL_K32(MultiByteToWideChar) int MultiByteToWideChar(UINT CodePage, DWORD dwFlags, LPCCH lpMultiByteStr,
@@ -1015,7 +1025,12 @@ typedef struct tagMSG {
   POINT pt;
   DWORD lPrivate;
 } MSG, *PMSG, *LPMSG;
-// lpfnWndProc must be (WNDPROC)FTL_WINAPI_ADDRESS(name) of a procedure defined with FTL_WINAPI_CALLBACK(name).
+#define WM_COPYDATA 0x004A
+typedef struct tagCOPYDATASTRUCT {
+    ULONG_PTR dwData;
+    DWORD cbData;
+    PVOID lpData;
+} COPYDATASTRUCT, *PCOPYDATASTRUCT;
 typedef struct tagWNDCLASSEXA {
   UINT cbSize, style;
   WNDPROC lpfnWndProc;
@@ -1099,9 +1114,7 @@ __FTL_U32(GetClassNameW) int GetClassNameW(HWND hWnd, LPWSTR lpClassName, int nM
 __FTL_U32(IsWindow) BOOL IsWindow(HWND hWnd);
 __FTL_U32(IsWindowVisible) BOOL IsWindowVisible(HWND hWnd);
 __FTL_U32(GetWindowThreadProcessId) DWORD GetWindowThreadProcessId(HWND hWnd, LPDWORD lpdwProcessId);
-__FTL_U32(EnumWindows) BOOL __ftl_win_EnumWindows(void* lpEnumFunc, LPARAM lParam);
-// lpEnumFunc must be FTL_WINAPI_ADDRESS(name) of a function defined with FTL_WINAPI_CALLBACK(name).
-static inline BOOL EnumWindows(void* lpEnumFunc, LPARAM lParam) { return __ftl_win_EnumWindows(lpEnumFunc, lParam); }
+__FTL_U32(EnumWindows) BOOL EnumWindows(WNDENUMPROC lpEnumFunc, LPARAM lParam);
 __FTL_U32(RegisterClassA) ATOM RegisterClassA(const WNDCLASSA* lpWndClass);
 __FTL_U32(RegisterClassW) ATOM RegisterClassW(const WNDCLASSW* lpWndClass);
 __FTL_U32(RegisterClassExA) ATOM RegisterClassExA(const WNDCLASSEXA* lpWndClass);
@@ -1147,7 +1160,7 @@ __FTL_U32(PostThreadMessageW) BOOL PostThreadMessageW(DWORD idThread, UINT Msg, 
 __FTL_U32(PostQuitMessage) void PostQuitMessage(int nExitCode);
 __FTL_U32(DefWindowProcA) LRESULT DefWindowProcA(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam);
 __FTL_U32(DefWindowProcW) LRESULT DefWindowProcW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam);
-__FTL_U32(SetTimer) UINT_PTR SetTimer(HWND hWnd, UINT_PTR nIDEvent, UINT uElapse, void* lpTimerFunc);
+__FTL_U32(SetTimer) UINT_PTR SetTimer(HWND hWnd, UINT_PTR nIDEvent, UINT uElapse, TIMERPROC lpTimerFunc);
 __FTL_U32(KillTimer) BOOL KillTimer(HWND hWnd, UINT_PTR uIDEvent);
 __FTL_U32(LoadCursorA) HCURSOR LoadCursorA(HINSTANCE hInstance, LPCSTR lpCursorName);
 __FTL_U32(LoadCursorW) HCURSOR LoadCursorW(HINSTANCE hInstance, LPCWSTR lpCursorName);
@@ -1381,4 +1394,6 @@ __FTL_SH32(CommandLineToArgvW) LPWSTR* CommandLineToArgvW(LPCWSTR lpCmdLine, int
 #ifdef __cplusplus
 }
 #endif
+#include <__ftl_winapi_ext.h>
+#include <__ftl_rcdefs.h>
 #endif

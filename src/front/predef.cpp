@@ -437,10 +437,45 @@ __ELF__ 1
 )";
 static const char os_int_macro[] = "__linux__";
 #elif defined(FTL_OS_WINDOWS)
+// Microsoft's keywords: the calling conventions name the Windows x64 convention (ms_abi) of code outside the program;
+// __cdecl is the default convention, as on Microsoft's x64 compiler.
 static const char os_macros[] = R"(__unix__ 1
 __unix 1
 __ftl_host_os__ 1
+__stdcall __attribute__((ms_abi))
+_stdcall __attribute__((ms_abi))
+__fastcall __attribute__((ms_abi))
+_fastcall __attribute__((ms_abi))
+__thiscall __attribute__((ms_abi))
+__vectorcall __attribute__((ms_abi))
+__cdecl
+_cdecl
+__int8 char
+__int16 short
+__int32 int
+__int64 long long
+__forceinline inline __attribute__((always_inline))
+__ptr32
+__ptr64
+__unaligned
+__w64
+__ftl_declspec_dllimport
+__ftl_declspec_dllexport
+__ftl_declspec_novtable
+__ftl_declspec_nothrow
+__ftl_declspec_restrict
+__ftl_declspec_noalias
+__ftl_declspec_allocator
+__ftl_declspec_empty_bases
+__ftl_declspec_safebuffers
+__ftl_declspec_noreturn __attribute__((noreturn))
+__ftl_declspec_noinline __attribute__((noinline))
+__ftl_declspec_selectany __attribute__((weak))
+__ftl_declspec_thread __thread
 )";
+static const char os_fn_macros[] = "__declspec(__x) __ftl_declspec_##__x\n"
+                                   "__ftl_declspec_align(__n) __attribute__((aligned(__n)))\n"
+                                   "__ftl_declspec_uuid(__s)\n";
 static const char os_int_macro[] = "__ftl_windows__";
 #elif defined(FTL_OS_WASI)
 static const char os_macros[] = R"(__wasi 1

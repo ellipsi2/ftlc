@@ -41,6 +41,7 @@ struct Type {
     bool fn_const = false;
     bool fn_vol = false;
     bool noproto = false;
+    bool ms_abi = false;
     u8 mref = 0;
     bool vol = false;
     bool pack = false;
@@ -775,6 +776,7 @@ struct Program {
     Func* main = nullptr;
     Vec<Func*> roots;
     UnorderedMap<const Func*, Array<u32, 3>> host_names;
+    Vec<Pair<Func*, Func*>> native_addrs;
 
     Var* exc_active = nullptr;
     Var* exc_parked = nullptr;

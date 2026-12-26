@@ -23,6 +23,8 @@
 #include "support/track.h"
 #include "ir/passes.h"
 #include "version.h"
+#include "os/windows/dll_exports.h"
+#include "os/windows/rc.h"
 
 extern char** environ;
 
@@ -220,6 +222,8 @@ struct Options {
     Vec<String> lib_dirs;
     Vec<String> exports;
     Vec<Pair<usize, String>> libs;
+    Vec<String> dll_libraries;  // x64-windows: import libraries, .def files and DLLs (see os/windows/dll_exports.h)
+    Vec<String> resource_inputs;  // x64-windows: resource scripts (.rc) and manifests (see os/windows/rc.h)
     String dep_file, dep_target;
     String output = Ftl::target_os_windows ? "a.exe" : "a.out";
     Vec<String> include_dirs;
@@ -1851,6 +1855,64 @@ bool runtime_library(StringView n) {
     return false;
 }
 
+// x64-windows: an import library, module-definition file or DLL on the command line, or found for -l<name> (as
+// <name>.lib, lib<name>.lib, <name>.def or <name>.dll in a -L directory), names functions its DLL exports; the
+// program's declarations of them are imported from it. -l of a library of Windows itself needs nothing.
+void bind_dll_libraries(Options& o) {
+    static Ftl::Windows::DllExports exports;
+    auto read = [&](const String& path) {
+        String why;
+        if (!Ftl::Windows::read_dll_exports(path, exports, why)) option_error("%s: %s", path.c_str(), why.c_str());
+        o.dll_libraries.push_back(path);
+    };
+    auto resource = [](StringView p) {
+        String l(p);
+        for (char& c : l) c = char(std::tolower(u8(c)));
+        return l.ends_with(".rc") || l.ends_with(".manifest");
+    };
+    for (usize k = 0; k < o.inputs.size();)
+        if (Ftl::Windows::is_dll_input(o.inputs[k]) || resource(o.inputs[k])) {
+            if (resource(o.inputs[k])) o.resource_inputs.push_back(o.inputs[k]);
+            else read(o.inputs[k]);
+            o.inputs.erase(o.inputs.begin() + k);
+            if (k < o.input_langs.size()) o.input_langs.erase(o.input_langs.begin() + k);
+        } else {
+            ++k;
+        }
+    for (usize l = 0; l < o.libs.size();) {
+        const String& name = o.libs[l].second;
+        bool exact = name.starts_with(':');
+        String file;
+        if (!runtime_library(name)) {
+            bool own = false;
+            for (const String& dir : o.lib_dirs) {
+                if (!exact && file_exists(dir + "/lib" + name + ".a")) {
+                    own = true;
+                    break;
+                }
+                for (const String& cand : exact ? Vec<String>{name.substr(1)}
+                                                : Vec<String>{name + ".lib", "lib" + name + ".lib", name + ".def", name + ".dll"})
+                    if (Ftl::Windows::is_dll_input(cand) && file_exists(dir + "/" + cand)) {
+                        file = dir + "/" + cand;
+                        break;
+                    }
+                if (!file.empty()) break;
+            }
+            if (own) {
+                ++l;
+                continue;
+            }
+        }
+        if (!file.empty()) read(file);
+        else if (!Ftl::Windows::system_library(exact ? StringView(name).substr(1) : StringView(name))) {
+            ++l;
+            continue;
+        }
+        o.libs.erase(o.libs.begin() + l);
+    }
+    if (!exports.empty()) Ftl::parse_setup.dll_symbols = &exports;
+}
+
 Options::Lang input_lang(const Options& opt, StringView path, usize k = 0) {
     for (; k < opt.inputs.size(); ++k)
         if (StringView(opt.inputs[k]) == path) {
@@ -1935,7 +1997,8 @@ String asm_as_c(StringView s) {
 
 Vec<String> asm_reads;
 
-String asm_preprocess(const Options& opt, const char* path, StringView text, bool markers) {
+// The text of an assembly file (.S), or with rc a resource script, after the preprocessor.
+String asm_preprocess(const Options& opt, const char* path, StringView text, bool markers, bool rc = false) {
 #if defined(__wasi__)
     static_cast<void>(opt), static_cast<void>(text), static_cast<void>(markers);
     Ftl::fatal("'%s': .S files are not available in the WebAssembly ftlc", path);
@@ -1950,10 +2013,10 @@ String asm_preprocess(const Options& opt, const char* path, StringView text, boo
         Options c = opt;
         c.preprocess = true, c.linemarkers = markers, c.deps = c.compile_only = c.syntax_only = c.assembly = false;
         c.output = tmp, c.output_set = true, c.input = path;
-        c.predefs += "#define __ASSEMBLER__ 1\n";
+        c.predefs += rc ? "#define RC_INVOKED 1\n" : "#define __ASSEMBLER__ 1\n";
         Vec<Unit> units(1);
-        units[0].path = path, units[0].src = asm_for_cpp(text);
-        included_text_filter = asm_for_cpp;
+        units[0].path = path, units[0].src = rc ? String(text) : asm_for_cpp(text);
+        if (!rc) included_text_filter = asm_for_cpp;
         String said;
         Ftl::diag_capture(&said);
         Ftl::Track::Recorder own;
@@ -1991,6 +2054,26 @@ String asm_preprocess(const Options& opt, const char* path, StringView text, boo
     result.append(out, from);
     return result;
 #endif
+}
+
+// The resources of the executable: each resource script compiled, each manifest the process manifest.
+void compile_resources(const Options& opt) {
+    for (const String& in : opt.resource_inputs) {
+        String l = in;
+        for (char& c : l) c = char(std::tolower(u8(c)));
+        if (l.ends_with(".manifest")) {
+            Ftl::Windows::Resource r;
+            r.type.id = 24, r.name.id = 1, r.lang = 0x409;
+            if (!Ftl::read_regular_file(in, r.data)) Ftl::fatal("'%s': cannot read the file", in.c_str());
+            Ftl::Track::read(in, r.data);
+            for (const Ftl::Windows::Resource& o : Ftl::Windows::pe_resources)
+                if (o.type == r.type && o.name == r.name) Ftl::fatal("'%s': the executable has a manifest already", in.c_str());
+            Ftl::Windows::pe_resources.push_back(std::move(r));
+            continue;
+        }
+        String pp = asm_preprocess(opt, in.c_str(), read_source(in.c_str()), true, true);
+        Ftl::Windows::RcCompiler(Ftl::Windows::rc_own_lines(pp, in), in, opt.include_dirs, Ftl::Windows::pe_resources).run();
+    }
 }
 
 Unit unit_from_source(const Options& opt, const char* path, const Vec<String>* dirs = nullptr, usize k = 0) {
@@ -3565,6 +3648,7 @@ int main_on_large_stack(int argc, char** argv) {
     }
     WpArgs wp = expand_wp_options(argc, argv);
     Options opt = parse_args(wp.argc, wp.argv);
+    if constexpr (Ftl::target_os_windows) bind_dll_libraries(opt);
 #if defined(__ftl_windows__)
     if (opt.output_set && !opt.compile_only && !opt.assembly && !opt.preprocess && !opt.syntax_only
         && opt.output.find('.', opt.output.rfind('/') + 1) == String::npos && !opt.output.starts_with("/dev/")
@@ -3740,6 +3824,7 @@ int compile_main(Options& opt) {
         }
         return status;
     }
+    if (!opt.assembly) compile_resources(opt);
     Vec<Vec<Unit>> lib_units(opt.libs.size());
     Vec<String> lib_paths(opt.libs.size());
     bool libs_linked = false;

@@ -132,6 +132,7 @@ enum : u8 { SufChar8 = 0x08, SufChar16 = 0x10, SufChar32 = 0x20, SufWide = 0x08 
 enum : u8 { SufStr8 = 0x04 };
 enum : u8 { SufRestrictName = 0x80 };
 enum : u8 { SufFallthrough = 1 };
+enum : u8 { SufMsAbi = 0x40 };
 
 struct Token {
     Tok kind;
@@ -222,6 +223,9 @@ struct LexResult {
         u32 names[3] = {};
     };
     Vec<HostAttr> host_attrs;
+    // Names of functions declared as host imports: their declaration does not load the library's function of the
+    // same name (on Windows, winsock2.h's socket is not the POSIX socket of FTLC's library).
+    UnorderedSet<u32> host_import_syms;
     UnorderedSet<u64> weak_vars;
     struct LazySpan {
         const char* begin;

@@ -74,6 +74,14 @@ void write_pe(
     }
     u32 imports_size = u32(20 * (img.imports.size() + 1));
     sections.push_back({".idata", tables_addr, tables, tables.size(), 0x40000040});
+    String rsrc;
+    u32 rsrc_rva = 0;
+    if (!Windows::pe_resources.empty()) {
+        u64 at = next_addr();
+        rsrc_rva = u32(at - base);
+        rsrc = Windows::rsrc_section(Windows::pe_resources, rsrc_rva);
+        sections.push_back({".rsrc", at, rsrc, rsrc.size(), 0x40000040});
+    }
     String strings(4, '\0'), symbols;
     Vec<String> long_names;
     long_names.reserve(debug.size());
@@ -123,6 +131,8 @@ void write_pe(
         u32{16});
     put(exports, exports_size, img.imports.empty() ? 0u : tables_rva, img.imports.empty() ? 0u : imports_size);
     head.resize(pe_at + 24 + 240, '\0');
+    if (!rsrc.empty())
+        put32(head, pe_at + 24 + 112 + 8 * 2, rsrc_rva), put32(head, pe_at + 24 + 116 + 8 * 2, u32(rsrc.size()));
     if (iat_hi)
         put32(head, pe_at + 24 + 112 + 8 * 12, u32(iat_lo - base)),
             put32(head, pe_at + 24 + 116 + 8 * 12, u32(iat_hi - iat_lo));

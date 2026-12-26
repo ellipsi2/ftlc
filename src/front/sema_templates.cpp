@@ -2962,6 +2962,7 @@ void Parser::type_key_to(Type* t, String& k) {
             }
             if (t->variadic) k += t->params.empty() ? "..." : ",...";
             k += t->nx ? ")!" : ")";
+            if (t->ms_abi) k += " ms_abi";
             if (t->fn_const) k += " const";
             if (t->fn_vol) k += " volatile";
             if (t->mref) k += t->mref == 1 ? " &" : " &&";

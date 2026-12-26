@@ -793,6 +793,13 @@ struct Module {
     u64 max_memory = 0;
     UnorderedMap<const Function*, Pair<String, String>> host_imports;
     Vec<Pair<Function*, String>> host_exports;
+    // A function returning the code address the host calls for a function: the function's import (target), or the
+    // thunk exported as export (a function the program defines).
+    struct NativeAddress {
+        const Function* target = nullptr;
+        String export_name;
+    };
+    UnorderedMap<const Function*, NativeAddress> native_addresses;
     i64 fn_ids = 0;
     Vec<i32> const_pool;
     UnorderedMap<u64, Vec<i32>> const_pool_index;

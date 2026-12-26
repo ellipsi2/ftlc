@@ -233,6 +233,8 @@ bool Parser::c_const_result(const Func* f) {
 }
 
 Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
+    if constexpr (target_os_windows)
+        if (Expr* e = ms_import_call(f, args, loc)) return e;
     use(f);
     Expr* e = mk(ExprKind::Call, f->ty->base, loc);
     e->fn = f;
@@ -813,7 +815,8 @@ bool Parser::same_type(Type* a, Type* b) {
         return a->sd == b->sd || (a->is_vector() && b->is_vector() && same_type(a->base, b->base))
             || (a->is_string() && b->is_string());
     if (a->kind == TypeKind::Func)
-        return a->nx == b->nx && a->fn_const == b->fn_const && a->fn_vol == b->fn_vol && same_signature(a, b) && same_type(a->base, b->base);
+        return a->nx == b->nx && a->fn_const == b->fn_const && a->fn_vol == b->fn_vol && a->ms_abi == b->ms_abi
+            && same_signature(a, b) && same_type(a->base, b->base);
     if (a->kind == TypeKind::Array) return a->count == b->count && same_type_cv(a->base, b->base);
     if (a->kind == TypeKind::Ref) return a->rref == b->rref && a->copy_in == b->copy_in && same_type(a->base, b->base);
     return a->is_arith();

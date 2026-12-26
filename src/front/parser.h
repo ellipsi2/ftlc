@@ -20,6 +20,8 @@ struct ParseSetup {
     const Vec<u8>* unit_langs = nullptr;
     usize c_lib_begin = 0, c_lib_end = 0;
     bool main_optional = false;
+    // x64-windows: the functions DLLs export (name -> DLL) by the import libraries on the command line
+    const UnorderedMap<String, String>* dll_symbols = nullptr;
 };
 extern ParseSetup parse_setup;
 

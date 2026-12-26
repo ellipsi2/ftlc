@@ -147,16 +147,41 @@ void append_host_thunks(Image& img, IR::Module& m) {
         if (fresh) img.link.imports.push_back({dll, -1, {}});
         return it->second;
     };
-    usize n = img.link.relocs.size();
-    for (usize k = 0; k < n; ++k) {
-        Function* f = img.link.relocs[k].func;
-        if (img.link.relocs[k].kind != RelocKind::CallRel32 || !f->undefined || f->text_pos >= 0) continue;
-        String dll, name;
+    auto import_of = [&](const Function* f, String& dll, String& name) {
         if (auto it = m.host_imports.find(f); it != m.host_imports.end())
             dll = it->second.first, name = it->second.second;
         else
             for (const HostPrefix& p : target_host_prefixes)
                 if (f->name.starts_with(p.prefix)) dll = String(p.module), name = f->name.substr(p.prefix.size());
+    };
+    Vec<Pair<usize, String>> export_refs;
+    usize n = img.link.relocs.size();
+    for (usize k = 0; k < n; ++k) {
+        Function* f = img.link.relocs[k].func;
+        if (img.link.relocs[k].kind != RelocKind::CallRel32 || !f->undefined || f->text_pos >= 0) continue;
+        String dll, name;
+        if (auto na = m.native_addresses.find(f); na != m.native_addresses.end()) {
+            while (img.a.pos() % 16) img.a.byte(0xCC);
+            f->text_pos = i64(img.a.pos());
+            bool exported = !na->second.export_name.empty();
+            if (!exported) {
+                import_of(na->second.target, dll, name);
+                if (dll.empty()) fatal("undefined reference to '{}'", na->second.target->name);
+                if (dll == "env" || dll == "*") dll = String(target_host_prefixes[0].module);
+            }
+            for (u8 b : {u8{0x48}, u8(exported ? 0x8D : 0x8B), u8{0x05}}) img.a.byte(b);
+            usize at = img.a.pos();
+            img.a.u32le(0), img.a.byte(0xC3);
+            if (exported) {
+                export_refs.push_back({at, na->second.export_name});
+                continue;
+            }
+            usize lib = add(dll), slot = img.link.imports[lib].names.size();
+            img.link.imports[lib].names.push_back(name);
+            img.link.relocs.push_back({static_cast<u32>(at), RelocKind::Rel32, false, -2 - i32(lib), i64(8 * slot)});
+            continue;
+        }
+        import_of(f, dll, name);
         if (dll.empty()) continue;
         while (img.a.pos() % 16) img.a.byte(0xCC);
         f->text_pos = i64(img.a.pos());
@@ -188,6 +213,8 @@ void append_host_thunks(Image& img, IR::Module& m) {
     for (const auto& [f, name] : m.host_exports) {
         while (img.a.pos() % 16) img.a.byte(0xCC);
         img.link.exports.push_back({name, u32(img.a.pos())});
+        for (const auto& [at, ref] : export_refs)
+            if (ref == name) img.a.patch32(at, u32(img.a.pos() - at - 4));
         host_callback(img.a, f->params, f, nullptr, attach, false, [&](Function* g) {
             img.add_call(img.a.call(), g);
         });

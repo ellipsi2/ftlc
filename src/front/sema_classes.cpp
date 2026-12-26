@@ -617,8 +617,77 @@ LexResult::AttrRec Parser::attrs_in(usize from, usize to) const {
     return r;
 }
 
+namespace {
+// A pointer to a function of FTLC's convention: what a DLL cannot call.
+bool ftlc_code_ptr(const Type* t) {
+    return t->kind == TypeKind::Ptr && !t->mem_of && t->base && t->base->kind == TypeKind::Func && !t->base->ms_abi;
+}
+}
+
+String Parser::header_dir(u32 line) const {
+    const char* file = nullptr;
+    u32 l = 0;
+    if (!diag_line_file(line, &file, &l) || !file) return {};
+    StringView f(file);
+    usize slash = f.find_last_of('/');
+    return slash == StringView::npos ? String(".") : String(f.substr(0, slash));
+}
+
+// The function-pointer fields of a structure are Windows' convention: a DLL calls what the program stores there.
+static void ms_fields(StructDef* sd, Arena& a, auto ptr) {
+    for (Field& fl : sd->fields)
+        if (ftlc_code_ptr(fl.ty)) {
+            Type* m = a.make<Type>(*fl.ty->base);
+            m->ptr_cache = m->unq = m->quals = nullptr;
+            m->ms_abi = true;
+            fl.ty = ptr(m);
+        }
+}
+
+// A header declaring a function of a DLL is the DLL's, and so is every header beside it: the structures they
+// declare are the DLL's, which calls the function pointers stored in them (AVCodecContext::get_format, ...).
+void Parser::dll_header(u32 line) {
+    String dir = header_dir(line);
+    if (dir.empty() || !dll_dirs_.insert(dir).second) return;
+    std::erase_if(fnptr_records_, [&](const Pair<StructDef*, String>& r) {
+        if (r.second != dir) return false;
+        ms_fields(r.first, arena(), [&](Type* t) { return ptr(t); });
+        return true;
+    });
+}
+
+void Parser::dll_record(StructDef* sd) {
+    if (std::ranges::none_of(sd->fields, [](const Field& fl) { return ftlc_code_ptr(fl.ty); })) return;
+    String dir = header_dir(peek(0).line);
+    if (dir.empty()) return;
+    if (dll_dirs_.contains(dir)) ms_fields(sd, arena(), [&](Type* t) { return ptr(t); });
+    else fnptr_records_.push_back({sd, std::move(dir)});
+}
+
 u16 Parser::declaration_attrs(Func* f, usize from, usize to) {
     if (pragma_weak(f->name) && !in_runtime()) f->attrs |= FnAttr::Weak, made_weak(f);
+    if constexpr (target_os_windows)
+        // A function the DLL of an import library on the command line exports (see os/windows/dll_exports.h).
+        if (parse_setup.dll_symbols && !in_runtime() && !f->ns && !f->method && !prog_.host_names.contains(f))
+            if (auto it = parse_setup.dll_symbols->find(String(interner().name(f->name)));
+                it != parse_setup.dll_symbols->end()) {
+                prog_.host_names[f] = {interner().intern(it->second) + 1, f->name + 1, 0};
+                dll_header(toks_[from].line);
+                // The DLL calls a function pointer passed to it in Windows' convention: such a parameter takes the
+                // address of a thunk (see Parser::ms_fn_cast).
+                if (std::ranges::any_of(f->ty->params, ftlc_code_ptr)) {
+                    Type* ft = arena().make<Type>(*f->ty);
+                    ft->ptr_cache = ft->unq = ft->quals = nullptr;
+                    for (Type*& p : ft->params)
+                        if (ftlc_code_ptr(p)) {
+                            Type* m = arena().make<Type>(*p->base);
+                            m->ptr_cache = m->unq = m->quals = nullptr;
+                            m->ms_abi = true;
+                            p = ptr(m);
+                        }
+                    f->ty = ft;
+                }
+            }
     if (lx_.attrs.empty() || in_runtime()) return 0;
     LexResult::AttrRec a = attrs_in(from, to);
     if (!a.at) return 0;
@@ -3538,6 +3607,8 @@ Type* Parser::class_body(Type* st, u32 name) {
     st->size = layout_round(off, align);
     st->align = align;
     sd->complete = true;
+    if constexpr (target_os_windows)
+        if (parse_setup.dll_symbols && !in_runtime() && !sd->tmpl) dll_record(sd);
     if (cxx() && (!sd->dtor || sd->dtor->defaulted)) {
         for (const Field& f : sd->fields) {
             Type* x = f.ty->elem();

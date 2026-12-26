@@ -3340,6 +3340,26 @@ class Parser {
     Func* dispatcher_for(Type* fty, bool wrapper, bool noproto = false);
     Expr* call_dispatcher(Func* d, Expr* fp, Vec<Expr*> a, SrcLoc loc);
     Expr* call_through_pointer(Expr* fp, Type* fty, Vec<Expr*>& args, SrcLoc loc);
+    Expr* ms_call(Expr* fp, Type* fty, Vec<Expr*>& args, SrcLoc loc, Expr* slot = nullptr);
+    Expr* ms_import_call(Func* f, Vec<Expr*>& args, SrcLoc loc);
+    Expr* ms_fn_cast(Expr* e, Type* to);
+    Expr* native_address(Func* f, Type* to, SrcLoc loc);
+    UnorderedMap<String, Func*> ms_callers_;
+    UnorderedMap<Func*, Func*> native_getters_;
+    // Converters from an FTLC function pointer (an id) to the code address Windows calls, by signature key.
+    struct NativeOf {
+        Func* fn;
+        usize built = SIZE_MAX;
+    };
+    OrderedMap<String, NativeOf> native_ofs_;
+    bool build_native_ofs();
+    // x64-windows: the directories of the headers that declare functions of a DLL, and the structures with
+    // function-pointer fields whose headers are in no such directory yet (see Parser::dll_record).
+    StringSet dll_dirs_;
+    Vec<Pair<StructDef*, String>> fnptr_records_;
+    String header_dir(u32 line) const;
+    void dll_header(u32 line);
+    void dll_record(StructDef* sd);
     Type* function_wrapper(Type* fty, bool move_only = false);
     bool is_function_wrapper(Type* t) const { return t->is_struct() && t->sd->fn_wrapper; }
     static bool scalar_or_ref_to_scalar(const Type* t) {
