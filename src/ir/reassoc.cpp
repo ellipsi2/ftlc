@@ -293,20 +293,31 @@ bool reassociate_by_height(Function& f) {
             default: return 1;
         }
     };
+    // In a loop header, work that does not depend on the block's loop-carried phis runs ahead out of order, so a
+    // chain on the recurrence is timed by rec: the recurrence's own latency, with such values ready at once.
+    Scratch<Vec<i32>> rec;
+    Scratch<Vec<u8>> carried;
+    rec.assign(usize(f.next_id), 0);
+    carried.assign(usize(f.next_id), 0);
     bool changed = false;
     for (usize bi = first < nb ? first : 0; bi < f.blocks.size(); ++bi) {
         Block* b = f.blocks[bi];
         if (bi != first && !candidate(b)) continue;
         made.clear();
-        bool block_changed = false;
+        bool block_changed = false, header = loop_header(b);
         for (usize at = 0; at < b->insts.size(); ++at) {
             Inst* v = b->insts[at];
             pos[v->id] = i32(at);
             if (v->dead) continue;
-            i32 h = 0;
+            i32 h = 0, r = 0;
+            bool c = v->op == Op::Phi && header && long_recurrence(v);
             for (const Inst* o : v->ops)
-                if (o->block == b && usize(o->id) < height.size()) h = max(h, height[o->id]);
+                if (o->block == b && usize(o->id) < height.size())
+                    h = max(h, height[o->id]), r = max(r, rec[o->id]), c |= carried[o->id] != 0;
+            carried[v->id] = c;
             height[v->id] = v->op == Op::Phi ? 0 : h + latency(v);
+            rec[v->id] = v->op == Op::Phi || !c ? 0 : r + latency(v);
+            const Vec<i32>& hs = c && v->op != Op::Phi ? rec : height;
             if (!scalar_assoc(v) || (uses[v->id] == 1 && user[v->id] && same_op(v, user[v->id]))) continue;
             if (!same_op(v, v->ops[0]) && !same_op(v, v->ops[1])) continue;
             leaves.clear();
@@ -327,35 +338,34 @@ bool reassociate_by_height(Function& f) {
                     konst = l;
                     if (add) continue;
                 }
-                i32 lh = l->block == b ? height[l->id] : 0;
+                i32 lh = l->block == b ? hs[l->id] : 0;
                 items.push_back({l, max(l->block == b ? pos[l->id] : -1, first_pos - 1), lh});
             }
             if (skip || items.size() < 3) continue;
-            stable_sort(items, [](const Item& x, const Item& y) { return x.key < y.key; });
-            {
-                usize late = 0;
-                for (usize k = 1; k < items.size(); ++k)
-                    if (items[k].height >= items[late].height) late = k;
-                Item l = items[late];
-                items.erase(items.begin() + late);
-                items.push_back(l);
-            }
+            // Earliest-ready operands are combined first, so each later one waits on as little as possible.
+            stable_sort(items, [](const Item& x, const Item& y) {
+                return x.height != y.height ? x.height < y.height : x.key < y.key;
+            });
             i32 lat = latency(v);
             {
                 i32 nh = items[0].height;
                 for (usize k = 1; k < items.size(); ++k) nh = max(nh, items[k].height) + lat;
                 if (add && konst) nh += lat;
-                if (nh >= height[v->id]) continue;
-                height[v->id] = nh;
+                if (nh >= hs[v->id]) continue;
             }
             uses.resize(max(uses.size(), usize(f.next_id) + items.size() + 1), 0);
             user.resize(uses.size(), nullptr);
             height.resize(uses.size(), 0);
             pos.resize(uses.size(), 0);
+            carried.resize(uses.size(), 0);
+            rec.resize(uses.size(), 0);
             join_flags(v, inner);
             auto make = [&](Item x, Item y) {
                 Inst* n = remade(f, b, seq, v, x.v, y.v, uses, user);
-                height[n->id] = max(x.height, y.height) + lat;
+                auto in_b = [&](const Vec<i32>& a, const Inst* o) { return o->block == b ? a[o->id] : 0; };
+                height[n->id] = max(in_b(height, x.v), in_b(height, y.v)) + lat;
+                carried[n->id] = (x.v->block == b && carried[x.v->id]) || (y.v->block == b && carried[y.v->id]);
+                rec[n->id] = carried[n->id] ? max(in_b(rec, x.v), in_b(rec, y.v)) + lat : 0;
                 Item r{n, max(x.key, y.key), height[n->id]};
                 made.push_back(r);
                 return r;
@@ -374,6 +384,13 @@ bool reassociate_by_height(Function& f) {
                 user[x.v->id] = user[y.v->id] = v;
             }
             v->drop_ub_flags();
+            {
+                i32 h = 0, r = 0;
+                for (const Inst* o : v->ops)
+                    if (o->block == b) h = max(h, height[o->id]), r = max(r, rec[o->id]);
+                height[v->id] = h + lat;
+                rec[v->id] = carried[v->id] ? r + lat : 0;
+            }
             block_changed = true;
         }
         if (!block_changed) continue;

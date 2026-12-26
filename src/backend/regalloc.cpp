@@ -949,6 +949,7 @@ class LinearScan {
             if (chosen < 0) chosen = first_free(ok);
         }
         if (iv.avoid_soft && passes == 2 && chosen >= 0 && free_choice) chosen = soft_avoid(cur, blocked, chosen);
+        if (chosen >= 0 && free_choice && scan_order_ && usize(cur) < base_n_) chosen = leave_for_partners(cur, blocked, chosen);
         if (chosen >= 0 && free_choice) {
             RegMask cycle = iv.copies.empty() ? 0 : phi_cycle_regs(cur);
             if (cycle >> chosen & 1) {
@@ -959,6 +960,27 @@ class LinearScan {
         return chosen;
     }
 
+    // A free choice should not take the register an interval starting soon wants for its copy/hint partner
+    // (e.g. a loop-carried value heading back to its phi's register); a user that starts where cur dies can
+    // share that register, so cur prefers it.
+    [[gnu::noinline]] i32 leave_for_partners(i32 cur, RegMask blocked, i32 chosen) const {
+        RegMask taken = 0, mine = 0;
+        const Vec<i32>& order = *scan_order_;
+        i32 end = ivs_[cur].end();
+        for (usize k = scan_k_, n = 0; k < order.size() && n < 16 && ivs_[order[k]].start() < end; ++k, ++n) {
+            i32 x = order[k];
+            bool user = ivs_[x].start() == end;
+            bool hints_cur = false;
+            for (i32 h : ivs_[x].hints) hints_cur |= h == cur;
+            RegMask m = partner_regs(x);
+            (user && hints_cur ? mine : taken) |= m;
+        }
+        RegMask same_kind = (cfg_.clobber_mask >> chosen & 1) ? cfg_.clobber_mask : ~cfg_.clobber_mask;
+        if (i32 r = first_free(~blocked & mine & ~taken); r >= 0) return r;
+        if (!(taken >> chosen & 1)) return chosen;
+        i32 r = first_free(~blocked & same_kind & ~taken);
+        return r >= 0 ? r : chosen;
+    }
     [[gnu::noinline]] i32 soft_avoid(i32 cur, RegMask blocked, i32 chosen) {
         i32 plain = prefer_saved_[group_root(ivs_, cur)] ? first_free(~blocked & ~cfg_.clobber_mask) : -1;
         if (plain < 0) plain = first_free(~blocked);

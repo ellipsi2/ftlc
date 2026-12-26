@@ -521,13 +521,15 @@ static Inst* match_bswap(Inst* root) {
            && !x->ops[0]->ops[0]->is_const();
 }
 
+static bool is_right_shift(Op op) { return op == Op::Shr || op == Op::Sar; }
 [[gnu::always_inline]] static inline bool plain_add(const Inst* i) {
     if (i->op != Op::Add) return false;
     const Inst* x = i->ops[0];
     const Inst* y = i->ops[1];
     return x->op != Op::Add && x->op != Op::Const && !(y->op == Op::Const && mul_of_add_const(x))
            && (y->op == Op::Const ? y->imm != 0 : y->op != Op::Add && y->op != Op::Sub && y->op != Op::Neg)
-           && !(x->op == Op::Not && y->op == Op::Const && y->imm == 1);
+           && !(x->op == Op::Not && y->op == Op::Const && y->imm == 1) && !(x->op == Op::Shl && is_right_shift(y->op))
+           && !(y->op == Op::Shl && is_right_shift(x->op));
 }
 
 [[gnu::always_inline]] static inline bool bounded_op(Op op) {
@@ -2214,12 +2216,14 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                 i->set_op(Op::ZExt);
                 changed = true;
             }
-            if (i->op == Op::Or && (i->ty == Ty::I32 || i->ty == Ty::I64)) {
+            // Shl(x, k) and Shr(x, w - k) share no bits, so Add and Xor join them as Or does.
+            if ((i->op == Op::Or || i->op == Op::Add || i->op == Op::Xor) && (i->ty == Ty::I32 || i->ty == Ty::I64)) {
                 int wbits = i->ty == Ty::I64 ? 64 : 32;
                 for (int side = 0; side < 2; ++side) {
                     Inst* l = i->ops[side];
                     Inst* r = i->ops[1 - side];
-                    if (l->op == Op::Shl && r->op == Op::Shr && l->ops[0] == r->ops[0] && l->ops[1]->is_const()
+                    if (l->op == Op::Shl && (r->op == Op::Shr || (r->op == Op::Sar && known_non_negative(r->ops[0])))
+                        && l->ops[0] == r->ops[0] && l->ops[1]->is_const()
                         && r->ops[1]->is_const() && l->ops[1]->imm > 0 && l->ops[1]->imm < wbits
                         && l->ops[1]->imm + r->ops[1]->imm == wbits) {
                         i->set_op(Op::Rotl);
@@ -2227,7 +2231,7 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                         changed = true;
                         break;
                     }
-                    if (!((l->op == Op::Shl && r->op == Op::Shr) || (l->op == Op::Shr && r->op == Op::Shl))
+                    if (i->op != Op::Or || !((l->op == Op::Shl && r->op == Op::Shr) || (l->op == Op::Shr && r->op == Op::Shl))
                         || l->ops[0] != r->ops[0] || l->ops[1]->is_const())
                         continue;
                     auto core = [&](Inst* v) {

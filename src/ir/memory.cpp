@@ -874,7 +874,7 @@ static bool widen_slices(Vec<const LocalScan::Access*>& as, UnorderedMap<Inst*, 
         for (usize j = k; j < e; ++j) same &= as[j]->at == lo && as[j]->size == hi - lo;
         if (!same) {
             i32 w = hi - lo;
-            ok = (w == 4 || w == 8) && as[k]->size == w;
+            ok = (w == 2 || w == 4 || w == 8) && as[k]->size == w;
             for (usize j = k; j < e && ok; ++j) {
                 const Access& x = *as[j];
                 Inst* i = x.i;
@@ -891,7 +891,7 @@ static bool widen_slices(Vec<const LocalScan::Access*>& as, UnorderedMap<Inst*, 
         }
         k = e;
     }
-    if (!ok || !any || mine.size() > 4) return false;
+    if (!ok || !any || mine.size() > 8) return false;
     for (auto& [i, sl] : mine) widen.insert({i, sl});
     return true;
 }
@@ -936,7 +936,8 @@ static bool split_mixed_width_accesses(Function& f, LocalScan& sc, bool small, b
     };
     for (auto& [aid, as] : acc) {
         Inst* a = as.front().a;
-        if (!small && a->imm >= 4 && f.blocks.size() <= 1000) {
+        // Also after unrolling (small): a local stored whole and read back in pieces by a now unrolled loop.
+        if (f.blocks.size() <= 1000) {
             sorted.clear();
             for (const Access& x : as) sorted.push_back(&x);
             if (widen_slices(sorted, widen)) continue;
@@ -1034,7 +1035,7 @@ static bool split_mixed_width_accesses(Function& f, LocalScan& sc, bool small, b
                 Inst* a = sc.slot[i->ops[0]->id];
                 i32 r = i32(sc.off[i->ops[0]->id]) - lo, size = i32(ty_size(i->mem));
                 Ty vt = w == 8 ? Ty::I64 : Ty::I32;
-                Inst* v = ob.load(vt, vt, ob.offset(a, lo));
+                Inst* v = ob.load(vt, w == 2 ? Ty::I16 : vt, ob.offset(a, lo));
                 sc.note(f, i, v, a, lo);
                 if (r) v = ob.make(Op::Shr, vt, {v, ob.constant(vt, 8 * r)});
                 if (vt == Ty::I64) v = ob.make(Op::Trunc, Ty::I32, {v});
@@ -1268,15 +1269,25 @@ static bool cut_copy_chains(Function& f, LocalScan& sc) {
     return true;
 }
 
+// Locals of 2 to 4 bytes usually hold one scalar, kept whole so that it is promoted as one value. One that no
+// access covers whole (constant stores aside, which split_scalar_allocas_scanned spreads over the fields) is an
+// aggregate, such as std::array<uint8_t, 4>, and is split into its fields like a larger one.
+static void keep_small_locals_whole(LocalScan& sc) {
+    UnorderedSet<i32> whole;
+    for (const LocalScan::Access& x : sc.acc)
+        if (x.a->imm < 5 && x.at == 0 && x.size == x.a->imm && !(x.i->op == Op::Store && x.i->ops[1]->is_const()))
+            whole.insert(x.a->id);
+    for (Inst* a : sc.allocas)
+        if (a->imm < 5 && !sc.bad[a->id] && whole.contains(a->id)) sc.bad[a->id] = LocalScan::bad_use;
+}
+
 static bool split_mixed_then_scalar(Function& f, LocalScan& sc, bool small) {
     bool widened = false;
     if (!small) cut_copy_chains(f, sc);
     sc.update(f);
     split_mixed_width_accesses(f, sc, small, widened);
     sc.update(f);
-    if (!small)
-        for (Inst* a : sc.allocas)
-            if (a->imm < 5 && !sc.bad[a->id]) sc.bad[a->id] = LocalScan::bad_use;
+    if (!small) keep_small_locals_whole(sc);
     return split_scalar_allocas_scanned(f, sc) || widened;
 }
 
@@ -1308,9 +1319,7 @@ bool sroa(Function& f, Sroa how) {
         erase_if(sc.acc, [&](const LocalScan::Access& x) { return sc.bad[x.a->id] == LocalScan::bad_use; });
     }
     if (scanned && how.scalars) {
-        if (how.fields && !how.small)
-            for (Inst* a : sc.allocas)
-                if (a->imm < 5) sc.bad[a->id] = LocalScan::bad_use;
+        if (how.fields && !how.small) keep_small_locals_whole(sc);
         split |= how.fields ? split_scalar_allocas_scanned(f, sc) : split_mixed_then_scalar(f, sc, how.small);
     }
     return (split || how.promote) && promote_allocas(f);

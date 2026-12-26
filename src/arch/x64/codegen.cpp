@@ -298,7 +298,7 @@ struct Fold {
         MaskTest = 12,    LeaAdd = 13,      FmaNeg = 14,      AndnNot = 15,     BlsOperand = 16,
         SplitCond = 17,   BtTest = 18,      ShiftCount = 19,  LowBits = 20,     ByteSplat = 21,
         Rol16Ext = 22,    TestCond = 23,    LeaScaled = 24,   ByteSwap16 = 25,  BzhiMask = 26,
-        BsrXor = 27,      TestReg = 28,
+        BsrXor = 27,      TestReg = 28,     NarrowRot = 29,
     };
     static bool reads_operands(Kind k) { return k >= Address; }
 };
@@ -981,6 +981,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         fold_loads();
         if (opt_ && seen(Op::VOp)) find_k1_only(), pin_masks();
         if (opt_) fold_scaled_adds();
+        if (opt_ && seen(Op::Shl)) fold_narrow_rotates();
         if (nested_sym_) unscale_nested_indexes();
         if (opt_ && seen(Op::FFma))
             for (Block* b : f_.blocks)
@@ -1213,6 +1214,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
                         && byte_compare_ok(u, l);
                     if (!ok && carry_fused_[u->id] && zero_test(u) && u->ops[0] == l)
                         for (ok = true; u->op != Op::Add;) u = uses_[u->id][0];
+                    if (!ok && opt_ && narrow_alu_ok(u, l)) {
+                        if (u->ops[0] == l) swap_operands(u);
+                        ok = true;
+                    }
                 } else if (u->ty == Ty::V256 || u->ty == Ty::V128) {
                     ok = u->op == Op::Splat && (u->ty == Ty::V256 || u->imm == splat_low_zero) && u->mem == l->mem
                         && !fp && (u->imm == 0 || u->imm == splat_low_zero);
@@ -1476,6 +1481,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 seen.n = n;
                 return zero_above(v->ops[1], bits, seen);
             }
+            case Op::Or:
+            case Op::Xor: return zero_above(v->ops[0], bits, seen) && zero_above(v->ops[1], bits, seen);
             case Op::Phi: {
                 if (std::find(seen.phi, seen.phi + seen.n, v) != seen.phi + seen.n) return true;
                 if (seen.n == 6) return false;
@@ -1569,6 +1576,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
         for (Inst* i : insts_of(f_))
             if (is_tls_addr(i) && !skip_[i->id] && !uses_[i->id].empty() && only_accesses(only_accesses, i))
                 skip_[i->id] = Fold::Remat;
+    }
+    // A byte/word load into an ALU op whose result is only stored at that width: the narrow op with a
+    // memory operand (xor r8, byte [m]). Kept to store-only results: measured on Skylake, re-extending
+    // the narrow result (movzx r32, r8 of the same register) or reading the merged full register after
+    // it was slower than movzx load + 32-bit op.
+    bool narrow_alu_ok(const Inst* u, const Inst* l) const {
+        bool alu = u->op == Op::Add || u->op == Op::Sub || u->op == Op::And || u->op == Op::Or || u->op == Op::Xor;
+        return alu && !skip_[u->id] && !carry_fused_[u->id] && u->ty == l->ty && u->ops[0] != u->ops[1]
+            && (u->ops[1] == l || (is_commutative(u->op) && !u->ops[1]->is_const() && skip_[u->ops[1]->id] != Fold::Fused))
+            && !uses_[u->id].empty() && !any_of(uses_[u->id], [&](const Inst* s) {
+                   return s->op != Op::Store || skip_[s->id] || s->ops[0] == u || ty_size(s->mem) > ty_size(l->mem);
+               });
     }
     bool folded_load_uses(Inst* l, Reg r) {
         bool hit = false;
@@ -1720,6 +1739,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                              : cls[RegisterFile::Int];
     }
     void def_hints(Inst* i, LiveInterval& iv, Block* b, usize k) {
+        if (i->ops.size() == 2 && skip_[i->ops[0]->id] == Fold::NarrowRot) iv.add_hint(i->ops[0]->ops[0]->id);
         if (is_two_address(i->op) && !skip_[i->ops[0]->id]) {
             iv.add_hint(i->ops[0]->id);
             LiveInterval& o = intervals_[i->ops[0]->id];
@@ -2018,6 +2038,70 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 skip_[y->id] = Fold::ScaledIndex;
             }
 #undef FTL_SCALED
+    }
+    // Bits of v some use can observe (all when unsure), so a narrow result may leave junk above them.
+    u64 demanded(const Inst* v, int depth = 0) const {
+        int bits = v->ty == Ty::I64 ? 64 : 32;
+        u64 r = 0, all = bits == 64 ? ~u64{0} : 0xFFFFFFFFu;
+        for (const Inst* u : uses_[v->id]) {
+            const Inst* c = u->ops.size() == 2 && u->ops[0] == v && u->ops[1] != v && u->ops[1]->op == Op::Const
+                ? u->ops[1] : nullptr;
+            int s = c ? int(c->imm & (bits - 1)) : 0;
+            auto up = [&] { return depth < 4 ? demanded(u, depth + 1) : ~u64{0}; };
+            u64 m = all;
+            switch (u->op) {
+                case Op::Store:
+                    if (u->ops[1] == v && u->ops[0] != v && !is_fp(u->mem) && ty_size(u->mem) < 8)
+                        m = (u64{1} << ty_size(u->mem) * 8) - 1;
+                    break;
+                case Op::ZExt8: case Op::SExt8: m = 0xFF; break;
+                case Op::ZExt16: case Op::SExt16: m = 0xFFFF; break;
+                case Op::And:
+                    if (c) {
+                        m = u64(c->imm) & up();
+                        break;
+                    }
+                    [[fallthrough]];
+                case Op::Or: case Op::Xor: case Op::ZExt: case Op::Trunc: m = up(); break;
+                case Op::Add: case Op::Sub: case Op::Mul:
+                    if (u64 d = up()) m = ~u64{0} >> std::countl_zero(d);
+                    else m = 0;
+                    break;
+                case Op::Shl: if (c) m = up() >> s; break;
+                case Op::Shr: case Op::Sar:
+                    if (c) {
+                        u64 d = up() & all;
+                        m = d << s | (u->op == Op::Sar && s && d >> (bits - s) ? u64{1} << (bits - 1) : 0);
+                    }
+                    break;
+                default: break;
+            }
+            if ((r |= m & all) == all) break;
+        }
+        return r;
+    }
+    // Or(Shl(x, k), Shr(x, w - k)) with x < 2^w and only its low w bits used (std::rotl on uint8_t or uint16_t,
+    // promoted to int) is one rol r8/r16: the low w bits match, and no use reads the bits above.
+    void fold_narrow_rotates() {
+        for (Block* b : f_.blocks)
+            for (Inst* o : b->insts) {
+                if ((o->op != Op::Or && o->op != Op::Add && o->op != Op::Xor) || o->ty != Ty::I32 || skip_[o->id]
+                    || o->ops[0] == o->ops[1])
+                    continue;
+                Inst* l = o->ops[o->ops[0]->op == Op::Shl ? 0 : 1];
+                Inst* r = o->ops[l == o->ops[0] ? 1 : 0];
+                auto part = [&](const Inst* s) {
+                    return s->ty == Ty::I32 && !skip_[s->id] && uses_[s->id].size() == 1 && s->ops[1]->op == Op::Const
+                        && s->ops[1]->imm > 0;
+                };
+                if (l->op != Op::Shl || (r->op != Op::Shr && r->op != Op::Sar) || !part(l) || !part(r)
+                    || l->ops[0] != r->ops[0] || skip_[l->ops[0]->id])
+                    continue;
+                i64 w = l->ops[1]->imm + r->ops[1]->imm;
+                PhiPath path;
+                if ((w == 8 || w == 16) && zero_above(l->ops[0], u32(w), path) && !(demanded(o) >> w))
+                    skip_[l->id] = skip_[r->id] = Fold::NarrowRot;
+            }
     }
     static i32 lea_scale(const Inst* m) {
         if (m->op == Op::Shl) return m->ops[1]->imm >= 1 && m->ops[1]->imm <= 3 ? 1 << m->ops[1]->imm : 0;
@@ -2736,6 +2820,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool masked_count(const Inst* c) const {
         if (skip_[c->id] == Fold::ShiftCount && c->op != Op::And) c = c->ops[0];
         return c->op == Op::And && skip_[c->id] == Fold::ShiftCount;
+    }
+    bool low_bits_only(const Inst* n, int bits) const {
+        return !uses_[n->id].empty() && std::all_of(uses_[n->id].begin(), uses_[n->id].end(), [&](const Inst* u) {
+            if (skip_[u->id] || u->ops[0] != n) return false;
+            int need = u->op == Op::ZExt8 || u->op == Op::SExt8 ? 8 : u->op == Op::ZExt16 || u->op == Op::SExt16 ? 16 : 64;
+            if (u->op == Op::And && u->ops[1]->op == Op::Const && u->ops[1]->imm > 0) need = 64 - __builtin_clzll(u64(u->ops[1]->imm));
+            return need <= bits;
+        });
     }
     bool counts_only(const Inst* n, u64 low) const {
         return !uses_[n->id].empty() && std::all_of(uses_[n->id].begin(), uses_[n->id].end(), [&](const Inst* u) {
@@ -5476,6 +5568,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
             return;
         } else {
             Alu op = alu_of(i->op);
+            if (skip_[y->id] == Fold::LoadOperand && y->op == Op::Load && ty_size(y->mem) < 4 && folded_load(y, ym)) {
+                with_mem(ym, [&](const Mem& m) { a_.alu_rm_narrow(op, d, m, int(ty_size(y->mem))); });
+                return finish(i, d);
+            }
             if (is_imm32(y)) a_.alu_ri(op, d, i32(y->imm), w);
             else if (in_memory(y, ym)) with_mem(ym, [&](const Mem& m) { a_.alu_rm(op, d, m, w); });
             else a_.alu_rr(op, d, get_gpr(y, GTmp), w);
@@ -6635,6 +6731,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::And:
             case Op::Or:
             case Op::Xor:
+                if (skip_[i->ops[0]->id] == Fold::NarrowRot) {
+                    Inst* l = i->ops[i->ops[0]->op == Op::Shl ? 0 : 1];
+                    Inst* r = i->ops[l == i->ops[0] ? 1 : 0];
+                    Inst* x = l->ops[0];
+                    bool b8 = l->ops[1]->imm + r->ops[1]->imm == 8;
+                    Reg d = dest(i, STmp);
+                    move_to(d, x);
+                    if (!zero_upper(x)) b8 ? a_.movzx8(d, d) : a_.movzx16(d, d);
+                    a_.rr({u8(b8 ? 0xC0 : 0xC1)}, 0, d, false, b8, b8 ? -1 : 0x66);
+                    a_.byte(u8(l->ops[1]->imm));
+                    return finish(i, d);
+                }
                 if (opt_ && byte_bool_op(i)) {
                     Inst* x = i->ops[0];
                     Inst* y = i->ops[1];
@@ -6671,9 +6779,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
                         a_.lea(d, m, w);
                         return finish(i, d);
                     }
-                    if (i->op == Op::Rotl && n && bmi2_ && in_reg(x) && reg_of(x) != d) {
+                    // x stays live: a rotate into d saves the copy when every user reads only bits the
+                    // rotate leaves equal to the shift's (e.g. (x >> 8) & 255)
+                    bool rot = i->op == Op::Rotl || (i->op == Op::Shr && n && low_bits_only(i, (w ? 64 : 32) - n));
+                    if (rot && n && bmi2_ && in_reg(x) && reg_of(x) != d) {
                         a_.vex_rr(3, 3, 0xF0, d, 0, reg_of(x), false, w);
-                        a_.byte(u8((w ? 64 : 32) - n));
+                        a_.byte(u8(i->op == Op::Rotl ? (w ? 64 : 32) - n : n));
                         return finish(i, d);
                     }
                     move_to(d, i->ops[0]);

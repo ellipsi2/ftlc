@@ -312,6 +312,10 @@ class Asm {
         if (code.size() == stored_end && m == stored && !is_xmm(stored_reg)) return alu_rr(op, d, stored_reg, w);
         rm({u8(int(op) * 8 + 3)}, d, m, w);
     }
+    void alu_rm_narrow(Alu op, Reg d, const Mem& m, int size) {
+        if (size == 1) rm({u8(int(op) * 8 + 2)}, d, m, false, true);
+        else rm({u8(int(op) * 8 + 3)}, d, m, false, false, 0x66);
+    }
     void alu_ri(Alu a, Reg d, i32 imm, bool w) {
         int op = int(a);
         if (a == Alu::And && imm >= 0) w = false;

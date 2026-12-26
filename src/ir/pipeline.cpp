@@ -191,7 +191,7 @@ static bool all_small_locals_escape(const Function& f) {
     Inst* cand[16];
     usize n = 0, escaped = 0;
     for (Inst* i : entry->insts)
-        if (i->op == Op::Alloca && i->imm >= 5 && i->imm <= split_local_max) {
+        if (i->op == Op::Alloca && i->imm >= 2 && i->imm <= split_local_max) {
             if (n == 16) return false;
             cand[n++] = i;
         }
@@ -438,6 +438,8 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             bool locals = (f.blocks.size() <= 128 ? has_entry_allocas(f) : has_small_allocas(f)) && simplify_cfg(f);
             if (full) locals |= split_copy_words(f);
             if (full) locals |= expand_small_mem_copies(f, false, true);
+            // Fully unrolled loops leave dead compares of local addresses, which would keep sroa off those locals.
+            if (full) eliminate_dead_code(f);
             bool promoted = (full || locals) && sroa(f, {.vectors = full, .scalars = locals, .small = true});
             if (promoted) simplify(f);
             if (full && if_convert(f, vectors_free(m, f), false, !promoted)) {
