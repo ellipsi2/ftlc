@@ -44,3 +44,8 @@ build/cross-$target $flags $defines -fsigned-char -Isrc -I$gen src/unity.cpp -o 
 ```
 
 `-fsigned-char` is needed for a compiler that runs on arm64 Linux.
+
+For `x64-windows`, use `-DFTL_ARCH_X64 -DFTL_OS_WINDOWS`, name the output `build/x64-windows/ftlc.exe`, and copy
+`src/os/windows/include` to `build/x64-windows/include` (where `ftlc.exe` finds `<windows.h>`). Build from a checkout
+with LF line endings (`git -c core.autocrlf=false clone`): with CRLF, `mkimage` stops with "lib_source_hash does
+not match the embedded sources".

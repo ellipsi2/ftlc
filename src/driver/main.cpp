@@ -1245,6 +1245,16 @@ Options parse_args(int argc, char** argv) {
             for (const char* in : o.inputs)
                 if (struct stat is{}; stat(in, &is) == 0 && is.st_dev == os.st_dev && is.st_ino == os.st_ino)
                     Ftl::fatal("input file '%s' is the same as output file", in);
+    if constexpr (Ftl::target_os_windows) {
+        // windows.h and its companions (src/os/windows/include) are installed in include/ beside the compiler.
+        char self[4096];
+        if (ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1); n > 0) {
+            String dir(self, usize(n));
+            usize slash = dir.find_last_of('/');
+            dir = slash == String::npos ? String(".") : dir.substr(0, slash);
+            if (access((dir + "/include/windows.h").c_str(), F_OK) == 0) o.after_dirs.push_back(dir + "/include");
+        }
+    }
     o.quote_count = u32(o.quote_dirs.size());
     o.include_dirs.insert(o.include_dirs.begin(), o.quote_dirs.begin(), o.quote_dirs.end());
     o.include_dirs.insert(o.include_dirs.end(), o.system_dirs.begin(), o.system_dirs.end());
