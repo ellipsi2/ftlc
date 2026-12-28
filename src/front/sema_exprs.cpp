@@ -999,7 +999,7 @@ static void check_vector_shape(const Type* elem, i64 bytes, SrcLoc loc) {
 Type* Parser::cxx_gvec(Type* elem, i64 bytes, SrcLoc loc) {
     check_vector_shape(elem, bytes, loc);
     prog_.gnu_vectors = true;
-    const Entry* e = lookup_q(qual_std, interner().intern("__ftl_gvec"));
+    const Entry* e = lookup_q(qual_std, S___ftl_gvec);
     if (!e || e->kind != EntryKind::Template) return gnu_vector(elem, bytes, loc);
     Type* t = instantiate_class(static_cast<TemplateDef*>(e->p), {TArg{elem, 0}, TArg{nullptr, bytes}});
     complete_lazy(t);
@@ -1513,7 +1513,7 @@ Expr* Parser::binary_class_operands(ExprKind op, Expr*& l, Expr*& r, SrcLoc loc)
             if (is_i128(l->ty)) l = cast(l, long_type);
             if (is_i128(r->ty)) r = cast(r, long_type);
         } else {
-            if (Type* o = (is_i128(l->ty) ? r : l)->ty; cxx() && o->is_class() && !is_i128(o))
+            if (Type* o = (is_i128(l->ty) ? r : l)->ty; cxx() && (o->is_class() || o->is_enum) && !is_i128(o))
                 if (Expr* u = user_operator(op_name(op), {l, r}, loc)) return u;
             return i128_binary(op, l, r, loc);
         }
@@ -1806,6 +1806,23 @@ Expr* Parser::binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
         if (op == ExprKind::Add && lt->is_integer() && rt->is_ptr()) return at_operator(ptr_offset(op, r, l), op, loc);
         if (op == ExprKind::Sub && lt->is_ptr() && rt->is_ptr()) {
             if (distinct_pointees(lt, rt)) return soft_bad_operands(op, l, r, loc, long_type);
+            if (Type *pa = Types::unqual(lt->base), *pb = Types::unqual(rt->base);
+                pa != pb && !lt->nullp && !rt->nullp && pa->kind != TypeKind::Func && pb->kind != TypeKind::Func
+                && (cxx() ? (pa->kind == TypeKind::Void) != (pb->kind == TypeKind::Void)
+                                && !(in_template_code() && !(soft_depth > 0 && !in_pattern_))
+                          : !c_types_compatible(pa, pb))) {
+                u32 sa = pa->kind == TypeKind::Void || has_vla(pa) ? 1 : pa->size;
+                u32 sb = pb->kind == TypeKind::Void || has_vla(pb) ? 1 : pb->size;
+                if (sa != sb || has_vla(pa) || has_vla(pb) || !sa) {
+                    if (sfinae_fails()) return int_lit(0, long_type, loc);
+                    fatal(loc, "invalid operands '{}' and '{}' to binary '-': pointers to different types",
+                          Types::display(lt), Types::display(rt));
+                }
+                if (!pa->is_enum && !pb->is_enum && warn_on(Warn::IncompatiblePointerTypes))
+                    warning(Warn::IncompatiblePointerTypes, loc,
+                            "subtraction of pointers to different types '{}' and '{}'", Types::display(lt),
+                            Types::display(rt));
+            }
             Expr* diff = unchecked(bin(ExprKind::Sub, long_type, cast(l, long_type), cast(r, long_type)));
             if (has_vla(lt->base))
                 return bin(ExprKind::Div, long_type, diff, cast(size_expr(lt->base), long_type));
@@ -1843,9 +1860,9 @@ Expr* Parser::binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
             && lt->base->sd != rt->base->sd && !lt->mem_of && !rt->mem_of) {
             if (is_base_of(rt->base, lt->base, nullptr)) l = upcast(l, rt->base);
             else if (is_base_of(lt->base, rt->base, nullptr)) r = upcast(r, lt->base);
-            u32 off = 1;
-            if (base_or_lib_base(rt->base, lt->base) && find_field(lt->base, S___base, &off) && off == 0) l = cast(l, rt);
-            else if (base_or_lib_base(lt->base, rt->base) && find_field(rt->base, S___base, &off) && off == 0) r = cast(r, lt);
+            u32 off;
+            if (lib_base_of(rt->base, lt->base, &off)) l = upcast(l, rt->base);
+            else if (lib_base_of(lt->base, rt->base, &off)) r = upcast(r, lt->base);
         }
         if (lt->is_ptr() && rt->is_ptr() && distinct_pointees(operand_type(l), operand_type(r))) {
             if (sfinae_fails()) return int_lit(0, int_type, loc);
@@ -1966,6 +1983,62 @@ Type* Parser::qualified_type(Type* base, bool atomic) {
         t->size = base->size, t->align = base->align;
     }
     return t;
+}
+
+Type* Parser::c_atomic_type(Type* base) {
+    bool atomic_struct = base->is_struct() && base->size <= 16 && std::has_single_bit(base->size);
+    if (!base->is_scalar() && !base->is_struct()) return base;
+    base = qualified_type(base, true);
+    if (atomic_struct) base->align = max(base->align, base->size);
+    return base;
+}
+
+Expr* Parser::atomic_struct_copy(Expr* l, Expr* r) {
+    auto locked = [&](const Type* t) {
+        return t->atomic && t->is_struct() && !(t->size <= 8 && std::has_single_bit(t->size)) && t->size;
+    };
+    bool from = locked(r->ty) && lvalue_operand(r), to = locked(l->ty) && l->is_lvalue();
+    if ((!from && !to) || !fn_ || in_runtime() || atomic_copy_off_) return nullptr;
+    SrcLoc loc = r->loc;
+    Type* vp = ptr(void_type);
+    Expr* seq = nullptr;
+    auto at = [&](Expr* e, Var*& pv) {
+        Type* plain = unqualified_type(e->ty, true);
+        pv = new_temp(ptr(plain), loc);
+        seq = comma(seq, assign(var_ref(pv, loc), cast(addr_of(e), ptr(plain))));
+        return plain;
+    };
+    auto addr = [&](Var* v) { return cast(var_ref(v, loc), vp); };
+    auto lock = [&](Var* pv, Expr* body) {
+        Expr* e = comma(rt_call(HookId::rt_atomic_lock, {addr(pv)}, loc), cast(body, void_type));
+        return comma(e, rt_call(HookId::rt_atomic_unlock, {addr(pv)}, loc));
+    };
+    Var* src = nullptr;
+    if (from) {
+        Var* pv = nullptr;
+        Type* plain = at(r, pv);
+        Var* v = new_temp(plain, loc);
+        Expr* ld = plain->size == 16
+            ? rt_call(HookId::rt_atomic_load16, {addr(pv), cast(addr_of(var_ref(v, loc)), vp)}, loc)
+            : lock(pv, assign(var_ref(v, loc), deref(var_ref(pv, loc), loc)));
+        seq = comma(seq, cast(ld, void_type));
+        r = var_ref(v, loc);
+        src = v;
+    }
+    if (!to) return comma(seq, assign(l, r));
+    Var* pv = nullptr;
+    Type* plain = at(l, pv);
+    if (!src) {
+        src = new_temp(plain, loc);
+        seq = comma(seq, assign(var_ref(src, loc), r));
+    }
+    Expr* st = plain->size == 16
+        ? rt_call(HookId::rt_atomic_rmw16,
+                  {addr(pv), cast(addr_of(var_ref(src, loc)), vp), cast(int_lit(0, long_type, loc), vp),
+                   int_lit(6, int_type, loc)},
+                  loc)
+        : lock(pv, assign(deref(var_ref(pv, loc), loc), var_ref(src, loc)));
+    return comma(comma(seq, cast(st, void_type)), var_ref(src, loc));
 }
 
 Type* Parser::unqualified_type(Type* t, bool atomic) {
@@ -2195,6 +2268,8 @@ Expr* Parser::assign(Expr* l, Expr* r, bool user) {
     if (cxx() && l->kind != ExprKind::Var)
         if (Expr* x = assign_value_first(l, r)) return x;
     if (l->kind == ExprKind::Comma) return comma(l->a, assign(l->b, r, user));
+    if ((l->ty->atomic || r->ty->atomic) && l->ty->is_struct() && !cxx()) [[unlikely]]
+        if (Expr* x = atomic_struct_copy(l, r)) return x;
     if (cxx() && l->kind == ExprKind::Assign && (l->ty->is_scalar() || l->ty->is_class()) && is_simple_lvalue(l->a)) {
         bool scalar = l->ty->is_scalar() || is_i128(l->ty) || is_sf(l->ty) || is_cplx(l->ty);
         if (!scalar || r->kind == ExprKind::Int || r->kind == ExprKind::Float || r->kind == ExprKind::InitList)
@@ -2422,8 +2497,9 @@ Expr* Parser::assign(Expr* l, Expr* r, bool user) {
                 && any_of(cands, [&](const Func* f) {
                        if (!f->tmpl_inst || f->ty->params.size() != f->hidden + 1u) return false;
                        Type* p = f->ty->params[f->hidden];
+                       bool c = ((p->pcv | unref(p)->cv) & Type::cv_const) != 0;
                        return p->kind == TypeKind::Ref && !p->copy_in && unref(p)->is_struct() && unref(p)->sd == l->ty->sd
-                           && (((p->pcv | unref(p)->cv) & Type::cv_const) != 0) == p->rref;
+                           && (c == p->rref || (p->rref && !has_implicit_move_ctor(l->ty->sd)));
                    });
             if (!cands.empty() && (!(same_class && !own_copy) || closer || obj_const(l) || vol || tmpl)) {
                 Vec<Expr*> args{l, r};
@@ -2531,7 +2607,7 @@ Expr* Parser::compound_assign(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
         Expr* pre = nullptr;
         Expr* lv = bind_once(lvalue_node(l), pre, loc);
         Expr* a = assign(lv, binary(op, lv, r, loc));
-        return pre ? comma(pre, a) : a;
+        return comma(pre, a);
     }
     if (Expr* s = compound_rhs_first(op, l, r, loc)) return s;
     if (cxx() && l->kind == ExprKind::Assign && l->ty->is_scalar() && is_simple_lvalue(l->a))
@@ -2564,7 +2640,7 @@ Expr* Parser::compound_assign(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
     Expr* pre = nullptr;
     Expr* lv = bind_once(l, pre, loc);
     Expr* a = assign(lv, binary(op, lv, r, loc));
-    return pre ? comma(pre, a) : a;
+    return comma(pre, a);
 }
 
 bool Parser::has_effects(Expr* e) {
@@ -2584,7 +2660,7 @@ bool Parser::has_effects(Expr* e) {
 }
 
 Expr* Parser::bind_once(Expr* e, Expr*& pre, SrcLoc loc) {
-    auto then = [&](Expr* x) { pre = pre ? comma(pre, x) : x; };
+    auto then = [&](Expr* x) { pre = comma(pre, x); };
     if (!fn_) return e;
     if (e->is_lvalue()) {
         if (is_simple_lvalue(e)) return e;
@@ -2661,7 +2737,7 @@ Expr* Parser::incdec(Expr* l, bool inc, bool post, SrcLoc loc) {
             Var* t = new_temp(l->ty, loc);
             e = comma(comma(assign(var_ref(t, loc), l), step), var_ref(t, loc));
         }
-        return pre ? comma(pre, e) : e;
+        return comma(pre, e);
     }
     if (cxx() && (l->ty->is_struct() || l->ty->is_enum)) {
         Vec<Expr*> ops{l};
@@ -2838,7 +2914,7 @@ Expr* Parser::index(Expr* base, Expr* idx, SrcLoc loc) {
         Expr* pre;
         Expr* b = str_bind(base, &pre);
         Expr* r = deref(binary(ExprKind::Add, str_data(b), idx, loc), loc);
-        return pre ? comma(pre, r) : r;
+        return comma(pre, r);
     }
     if (idx->ty->is_ptr() || idx->ty->kind == TypeKind::Array) {
         if (cxx() && has_effects(base) && has_effects(idx)) {
@@ -2874,7 +2950,22 @@ Expr* Parser::member(Expr* base, const Field& f, u32 off) {
     e->in_union |= f.in_union;
     e->bit_width = f.bit_width;
     e->bit_offset = f.bit_offset;
+    if (e->in_union && f.ty->kind == TypeKind::Ptr && f.ty->base && f.ty->base->kind == TypeKind::Func && !f.ty->mem_of)
+        [[unlikely]] union_fn_member(base->ty, f);
     return e;
+}
+
+[[gnu::noinline]] void Parser::union_fn_member(const Type* u, const Field& f) {
+    if (in_runtime() || !u->is_struct() || !u->sd) return;
+    for (const Field& o : u->sd->fields)
+        if (&o != &f && (u->sd->is_union || o.in_union) && !o.bit_width && o.ty
+            && ((o.ty->kind == TypeKind::Ptr && !o.ty->mem_of && !(o.ty->base && o.ty->base->kind == TypeKind::Func))
+                || (o.ty->is_integer() && o.ty->size == f.ty->size))) {
+            String k = sig_key(f.ty->base);
+            fp_cast_from_[String()].insert(k);
+            fp_raw_.insert(std::move(k));
+            return;
+        }
 }
 
 Expr* Parser::pun(Expr* e) {

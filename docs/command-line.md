@@ -23,7 +23,7 @@ ftlc -MD -MF dep.d main.c   # make dependencies (also -MMD -MT -MP)
 `-lm`, `-lpthread`, `-lstdc++` need nothing; any other library: add its sources.
 
 An object file (`-c`) and an archive of them hold the source text, absolute paths and the `-D` definitions:
-treat them as source. To share a program without its source, ship the linked executable.
+treat them as source; only `ftlc` can link them. To share a program without its source, ship the linked executable.
 
 ## Speed
 
@@ -76,8 +76,9 @@ See [diagnostics](diagnostics.md).
 ## Other commands
 
 ```sh
-ftlc upgrade                    # install the newest release (the x86-64 Linux binary)
+ftlc upgrade                    # install the newest release (x86-64 or arm64 Linux, macOS on Apple silicon)
 ftlc upgrade --check            # only say whether there is one
 ```
 
-`--force` reinstalls this version, or installs an older one.
+`ftlc upgrade <version>` installs that release, newer or older. `--force` reinstalls this version, or installs
+the latest release when it is older than this one.

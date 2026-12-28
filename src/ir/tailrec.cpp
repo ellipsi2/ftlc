@@ -17,21 +17,14 @@ struct TailSite {
 
 bool is_forwarding(const Block* r) {
     for (const Inst* i : r->insts)
-        if (i->op != Op::Phi && i != r->terminator()) return false;
+        if (i->op != Op::Phi && i->op != Op::Const && i != r->terminator()) return false;
     return r->terminator()->op == Op::Br || r->terminator()->op == Op::Ret;
 }
 
 constexpr int max_forwarding_hops = 8;
-bool return_path(Block* p, Inst** v) {
-    Inst* t = p->terminator();
-    if (t->op == Op::Ret) {
-        *v = t->ops.empty() ? nullptr : t->ops[0];
-        return true;
-    }
-    if (t->op != Op::Br) return false;
+bool return_along(Block* p, Block* r, Inst** v) {
     Vec<Pair<Block*, Block*>> edges;
     Block* prev = p;
-    Block* r = p->succs[0];
     for (int steps = 0; steps < max_forwarding_hops; ++steps) {
         if (!is_forwarding(r)) return false;
         edges.push_back({prev, r});
@@ -41,7 +34,7 @@ bool return_path(Block* p, Inst** v) {
             for (usize k = edges.size(); k-- > 0 && x;) {
                 auto [from, blk] = edges[k];
                 if (x->op == Op::Phi && x->block == blk) x = x->ops[pred_index(blk, from)];
-                else if (x->block == blk) return false;
+                else if (x->block == blk && x->op != Op::Const) return false;
             }
             *v = x;
             return true;
@@ -50,6 +43,61 @@ bool return_path(Block* p, Inst** v) {
         r = r->succs[0];
     }
     return false;
+}
+
+bool return_path(Block* p, Inst** v) {
+    Inst* t = p->terminator();
+    if (t->op == Op::Ret) {
+        *v = t->ops.empty() ? nullptr : t->ops[0];
+        return true;
+    }
+    return t->op == Op::Br && return_along(p, p->succs[0], v);
+}
+
+void return_boolean_calls(Function& f) {
+    if (f.ret_ty != Ty::I32) return;
+    auto self = [&](const Inst* v) { return v->op == Op::Call && v->callee == &f; };
+    auto yields_bool = [&](auto& me, const Inst* v, int depth) -> bool {
+        if (self(v) || is_boolean(v)) return true;
+        return v->op == Op::Phi && depth < 3 && v->ops.size() <= 16
+            && std::ranges::all_of(v->ops, [&](const Inst* o) { return o == v || me(me, o, depth + 1); });
+    };
+    Vec<Block*> sites;
+    for (Block* p : f.blocks) {
+        const Inst* t = p->terminator();
+        bool ret = t->op == Op::Ret && !t->ops.empty() && t->ops[0]->op == Op::Ne;
+        if (!ret && (t->op != Op::CondBr || p->succs[0] == p->succs[1])) continue;
+        const Inst* c = t->ops[0];
+        if ((c->op == Op::Ne || c->op == Op::Eq) && c->ops[1]->is_const(0)) c = c->ops[0];
+        if (!self(c) || c->block != p) continue;
+        auto after = p->insts.begin() + p->index_of(c) + 1;
+        if (std::any_of(after, p->insts.end() - 1, [](const Inst* i) { return has_side_effects(i->op); })) continue;
+        if (ret) {
+            sites.push_back(p);
+            continue;
+        }
+        usize yes = t->ops[0]->op == Op::Eq ? 1 : 0;
+        Inst *one = nullptr, *zero = nullptr;
+        if (return_along(p, p->succs[yes], &one) && return_along(p, p->succs[1 - yes], &zero) && one && zero
+            && one->is_const(1) && zero->is_const(0))
+            sites.push_back(p);
+    }
+    if (sites.empty()) return;
+    for (const Block* b : f.blocks) {
+        const Inst* t = b->terminator();
+        if (t->op == Op::Ret && (t->ops.empty() || !yields_bool(yields_bool, t->ops[0], 0))) return;
+    }
+    for (Block* p : sites) {
+        Inst* t = p->terminator();
+        Inst* c = t->ops[0]->op == Op::Call ? t->ops[0] : t->ops[0]->ops[0];
+        BlockList succs = p->succs;
+        for (Block* s : succs) remove_pred(s, p);
+        set_form(t, Op::Ret, {c});
+        p->succs.clear();
+    }
+    remove_unreachable(f);
+    eliminate_dead_code(f);
+    f.cfg_changed();
 }
 
 template <class Uses>
@@ -136,6 +184,7 @@ bool eliminate_tail_recursion(Function& f) {
     if (!h->preds.empty()) return false;
     for (Inst* i : h->insts)
         if (i->op == Op::Alloca) return false;
+    return_boolean_calls(f);
     Vec<u32> use_count;
     auto uses = [&](const Inst* i) {
         if (use_count.empty()) count_operand_uses(f, use_count);
@@ -143,6 +192,8 @@ bool eliminate_tail_recursion(Function& f) {
     };
     bool int_ret = f.ret_ty == Ty::I32 || f.ret_ty == Ty::I64;
     Vec<TailSite> sites;
+    Op acc_op = Op::Add;
+    bool acc_set = false;
     for (Block* p : f.blocks) {
         Inst* v = nullptr;
         if (!return_path(p, &v)) continue;
@@ -161,13 +212,16 @@ bool eliminate_tail_recursion(Function& f) {
             sites.push_back({p, v, nullptr, nullptr});
             continue;
         }
-        if (!int_ret || v->op != Op::Add || v->block != p) continue;
+        bool ac = v->op == Op::Add || v->op == Op::Mul || v->op == Op::And || v->op == Op::Or || v->op == Op::Xor;
+        if (!int_ret || !ac || v->block != p || (acc_set && v->op != acc_op)) continue;
         for (int side = 0; side < 2; ++side) {
             Inst* c = v->ops[side];
             Inst* y = v->ops[1 - side];
             if (c == y || !is_tail_position(f, c, p, uses) || uses(v) != 1) continue;
             if (y->block == p && p->index_of(y) > p->index_of(c)) continue;
             sites.push_back({p, c, v, y});
+            acc_op = v->op;
+            acc_set = true;
             break;
         }
     }
@@ -194,7 +248,11 @@ bool eliminate_tail_recursion(Function& f) {
     IRBuilder hb = IRBuilder(f).collect(h, new_phis);
     for (usize k = 0; k < args.size(); ++k)
         if (args[k]) rp.set(args[k], phis[k] = hb.make(Op::Phi, args[k]->ty, {args[k]}));
-    Inst* acc = need_acc ? hb.make(Op::Phi, f.ret_ty, {IRBuilder(f).at_index(e, 0).constant(f.ret_ty, 0)}) : nullptr;
+    Inst* acc = nullptr;
+    if (need_acc) {
+        i64 identity = acc_op == Op::Mul ? 1 : acc_op == Op::And ? -1 : 0;
+        acc = hb.make(Op::Phi, f.ret_ty, {IRBuilder(f).at_index(e, 0).constant(f.ret_ty, identity)});
+    }
     rp.apply(f);
     h->edit_insts([&](Vec<Inst*>& v) { v.insert(v.begin(), new_phis.begin(), new_phis.end()); });
     for (auto& s : sites) {
@@ -211,7 +269,7 @@ bool eliminate_tail_recursion(Function& f) {
             if (s.combine) {
                 Inst* y = s.other;
                 y = rp.resolve(y);
-                next = IRBuilder(f).before_terminator(p).make(Op::Add, f.ret_ty, {acc, y});
+                next = IRBuilder(f).before_terminator(p).make(acc_op, f.ret_ty, {acc, y});
             }
             add_operand(acc, next);
         }
@@ -222,7 +280,7 @@ bool eliminate_tail_recursion(Function& f) {
         for (Block* b : f.blocks) {
             Inst* t = b->terminator();
             if (t->op != Op::Ret || t->ops.empty()) continue;
-            set_operand(t, 0, IRBuilder(f).before_terminator(b).make(Op::Add, f.ret_ty, {acc, t->ops[0]}));
+            set_operand(t, 0, IRBuilder(f).before_terminator(b).make(acc_op, f.ret_ty, {acc, t->ops[0]}));
         }
     f.blocks.pop_back();
     f.blocks.insert(f.blocks.begin(), e);

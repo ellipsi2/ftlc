@@ -327,9 +327,6 @@ struct Droppable {
     Vec<u32> in_place;
 };
 #endif
-bool id_char(char ch) {
-    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
-}
 #if defined(FTLC_MKIMAGE)
 
 const Vec<String>& compiler_names() {
@@ -338,8 +335,7 @@ const Vec<String>& compiler_names() {
         Vec<String> out;
         bool any = false;
         while (!files.empty()) {
-            String path = files.back();
-            files.pop_back();
+            String path = take_back(files);
             if (contains(seen, path)) continue;
             seen.push_back(path);
             String text;
@@ -398,13 +394,13 @@ const Vec<String>& compiler_names() {
                     for (usize p; (p = plain.find("{}")) != String::npos;) plain.erase(p, 2);
                     bool prose = plain.find(' ') != String::npos && plain.find_first_of("{};=#") == String::npos;
                     for (usize w = b; w < e;) {
-                        if (!id_char(text[w]) || (text[w] >= '0' && text[w] <= '9')) {
+                        if (!is_ident_char(text[w]) || (text[w] >= '0' && text[w] <= '9')) {
                             w += text[w] == '\\' ? 2 : 1;
-                            while (w < e && text[w - 1] >= '0' && text[w - 1] <= '9' && id_char(text[w])) ++w;
+                            while (w < e && text[w - 1] >= '0' && text[w - 1] <= '9' && is_ident_char(text[w])) ++w;
                             continue;
                         }
                         usize we = w;
-                        while (we < e && id_char(text[we])) ++we;
+                        while (we < e && is_ident_char(text[we])) ++we;
                         StringView word = StringView(text).substr(w, we - w);
                         bool named = !prose || word.starts_with("__")
                                   || StringView(text).substr(b, w - b).ends_with("::");
@@ -921,7 +917,7 @@ void take_hooks(SegSource& g) {
         bool decl = i + 6 < t.size() && t[i].kind == Tok::LBrack && t[i + 1].kind == Tok::LBrack
             && t[i + 2].kind == Tok::Ident && t[i + 3].kind == Tok::ColonColon && t[i + 4].kind == Tok::Ident
             && t[i + 5].kind == Tok::LParen && interner().name(t[i + 2].sym) == "ftl"
-            && interner().name(t[i + 4].sym) == "hooks";
+            && t[i + 4].sym == S_hooks;
         if (!decl) {
             t[w++] = t[i++];
             continue;
@@ -987,12 +983,11 @@ void record_uses(SegSource& g, const Vec<u8>& is_key) {
             default: return false;
         }
     };
-    static const u32 sym_this = interner().intern("this");
     auto member = [](const Vec<Token>& toks, usize i) {
         if (i > 1 && toks[i - 1].kind == Tok::KwTemplate) --i;
         return i > 1
             && (toks[i - 1].kind == Tok::Dot
-                || (toks[i - 1].kind == Tok::Arrow && toks[i - 2].kind == Tok::Ident && toks[i - 2].sym == sym_this));
+                || (toks[i - 1].kind == Tok::Arrow && toks[i - 2].kind == Tok::Ident && toks[i - 2].sym == S_this));
     };
     auto builtin_of = [&](u32 sym) -> u32 {
         StringView n = interner().name(sym);
@@ -1001,14 +996,13 @@ void record_uses(SegSource& g, const Vec<u8>& is_key) {
         u32 x = interner().intern(ll.empty() ? String(n.substr(10)) : ll);
         return x < is_key.size() && is_key[x] ? x : 0;
     };
-    static const u32 sym_union = interner().intern("union"), sym_friend = interner().intern("friend");
     auto starts_class = [](const Vec<Token>& toks, usize b, usize i) {
         for (int angle = 0; i-- > b;) {
             Tok k = toks[i].kind;
             if (k == Tok::Semi || k == Tok::LBrace || k == Tok::RBrace || k == Tok::Assign || k == Tok::LazyBody)
                 return false;
             angle -= angle_nesting(k);
-            if (angle == 0 && (k == Tok::KwStruct || k == Tok::KwClass || (k == Tok::Ident && toks[i].sym == sym_union)))
+            if (angle == 0 && (k == Tok::KwStruct || k == Tok::KwClass || (k == Tok::Ident && toks[i].sym == S_union)))
                 return i == b || toks[i - 1].kind != Tok::KwEnum;
         }
         return false;
@@ -1025,7 +1019,7 @@ void record_uses(SegSource& g, const Vec<u8>& is_key) {
         for (usize k = i; k-- > b;) {
             Tok x = toks[k].kind;
             if (x == Tok::Semi || x == Tok::LBrace || x == Tok::RBrace || x == Tok::Colon) break;
-            if (x == Tok::Assign || (x == Tok::Ident && toks[k].sym == sym_friend)) return false;
+            if (x == Tok::Assign || (x == Tok::Ident && toks[k].sym == S_friend)) return false;
         }
         return true;
     };
@@ -1108,8 +1102,7 @@ void record_uses(SegSource& g, const Vec<u8>& is_key) {
         for (const Token& x : toks)
             if (x.kind == Tok::Ident && macros->contains(x.sym)) work.push_back(x.sym);
         while (!work.empty()) {
-            u32 m = work.back();
-            work.pop_back();
+            u32 m = take_back(work);
             if (contains(seen, m)) continue;
             seen.push_back(m);
             auto [it, fresh] = macro_keys.try_emplace(m);
@@ -1159,7 +1152,7 @@ void check_demand_records(const Vec<SegSource>& segs) {
         for (auto [id, entity] : h.hooks) {
             if (!hook_on_demand(id)) continue;
             auto world = [&](const SegSource& g) { return g.cxx == h.cxx && g.strict == h.strict; };
-            Vec<u32> keys = {entity}, seen = {entity};
+            Vec<u32> keys = {entity};
             for (usize i = 0; i < keys.size(); ++i)
                 for (const SegSource& g : segs) {
                     if (!world(g)) continue;
@@ -1173,8 +1166,8 @@ void check_demand_records(const Vec<SegSource>& segs) {
                                   "namespace", String(interner().name(key)),
                                   String(interner().name(entity)));
                         for (u32 u : d.uses[k])
-                            if (u32 w = g.kind != 1 ? u | by_runtime : u; !contains(seen, w))
-                                seen.push_back(w), keys.push_back(w);
+                            if (u32 w = g.kind != 1 ? u | by_runtime : u; !contains(keys, w))
+                                keys.push_back(w);
                     }
                 }
             Vec<u32> pins;
@@ -1708,12 +1701,12 @@ String build_library_image() {
                 const LexResult::LazySpan& sp = g.lr.lazy[k];
                 bool safe = true;
                 for (usize i = 0; i < sp.len && safe;) {
-                    if (!id_char(sp.begin[i])) {
+                    if (!is_ident_char(sp.begin[i])) {
                         ++i;
                         continue;
                     }
                     usize e = i;
-                    while (e < sp.len && id_char(sp.begin[e])) ++e;
+                    while (e < sp.len && is_ident_char(sp.begin[e])) ++e;
                     i64 id = interner().find(StringView(sp.begin + i, e - i));
                     safe = id < 0 || !unsafe_name(u32(id));
                     i = e;
@@ -1776,22 +1769,21 @@ String build_library_image() {
         StringView names;
     };
     Vec<Dir> dir;
-    Vec<String> bodies;
     UnorderedMap<String, u32> body_index;
+    Vec<StringView> bodies;
     BodyPool pool;
     const char* dump = debug_env().image_records;
-    Vec<u8> use_key = is_key;
     for (const SegSource& g : segs)
         for (auto [id, entity] : g.hooks)
-            if (id == u16(HookId::lib_map_btree) && entity < use_key.size()) use_key[entity] = 0;
-    Vec<u8> c_use_key = use_key, c_name(use_key.size(), 0);
+            if (id == u16(HookId::lib_map_btree) && entity < is_key.size()) is_key[entity] = 0;
+    Vec<u8> c_use_key = is_key, c_name(is_key.size(), 0);
     for (const SegSource& g : segs)
         if (!g.cxx)
             for (u32 k : g.drop.name) c_name[k] = 1;
     for (usize k = 0; k < c_use_key.size(); ++k)
         if (!c_name[k] && !interner().name(u32(k)).starts_with("__")) c_use_key[k] = 0;
     for (SegSource& g : segs) {
-        const Vec<u8>& keys = g.kind == 1 || !g.cxx ? use_key : c_use_key;
+        const Vec<u8>& keys = g.kind == 1 || !g.cxx ? is_key : c_use_key;
         if (g.kind == 2) {
             auto all = std::make_shared<MacroTable>(*std::static_pointer_cast<MacroTable>(rt_macros[g.cxx][g.strict]));
             auto own = g.lr.lazy_macros;
@@ -1807,8 +1799,8 @@ String build_library_image() {
     for (SegSource& g : segs) {
         if (dump && !g.strict) dump_records(g, dump[0] == '2');
         String body = segment_body(g, pool);
-        auto [it, fresh] = body_index.try_emplace(body, u32(bodies.size()));
-        if (fresh) bodies.push_back(std::move(body));
+        auto [it, fresh] = body_index.try_emplace(std::move(body), u32(bodies.size()));
+        if (fresh) bodies.push_back(it->first);
         dir.push_back({g.kind, g.cxx, g.strict, it->second, g.names});
     }
     check_demand_records(segs);
@@ -1830,8 +1822,8 @@ String build_library_image() {
     for (u64 s : in.slots()) w.put_u64(s);
     w.str(pool.data);
     w.put_u32(u32(bodies.size()));
-    for (const String& b : bodies) w.put_u32(u32(b.size()));
-    for (const String& b : bodies) w.out.append(b);
+    for (StringView b : bodies) w.put_u32(u32(b.size()));
+    for (StringView b : bodies) w.out.append(b);
     w.put_u32(u32(dir.size()));
     for (const Dir& d : dir) {
         w.put_u8(d.kind);
@@ -2266,12 +2258,15 @@ struct Filter {
             f.recs.resize(first + nrec);
             LibraryLoad::Rec* recs = f.recs.data() + first;
             u32* head = f.head.data();
+            const u8* ent = np.ent;
+            const u16 pi = u16(f.parts.size() - 1);
             for (u32 k = 0; k < nrec; ++k) {
-                u32 key = recs[k].key = u32_at(np.ent + 12 * usize(k));
-                recs[k].part = u16(f.parts.size() - 1);
+                LibraryLoad::Rec& rc = recs[k];
+                u32 key = rc.key = u32_at(ent + 12 * usize(k));
+                rc.part = pi;
                 u32 index = u32(first + k);
                 if (key < nsym) {
-                    recs[k].next = head[key];
+                    rc.next = head[key];
                     head[key] = index + 1;
                 } else {
                     f.conds.push_back(index);
@@ -2302,8 +2297,16 @@ struct Filter {
             u32 nd = s.read_u32();
             if (!s.need(usize(nd) * 4)) nd = 0;
             if (nd && f.is_demand.empty()) f.is_demand.assign(f.nsym, 0);
-            for (u32 q = 0; q < nd; ++q)
-                if (u32 k = s.read_u32(); k < f.nsym && !f.is_demand[k]) f.is_demand[k] = 1, f.demand.push_back(k);
+            if (nd) {
+                const u8* keys = s.p;
+                s.p += usize(nd) * 4;
+                u8* is_demand = f.is_demand.data();
+                const u32 nsym = f.nsym;
+                f.demand.reserve(f.demand.size() + nd);
+                for (u32 q = 0; q < nd; ++q)
+                    if (u32 k = u32_at(keys + 4 * usize(q)); k < nsym && !is_demand[k])
+                        is_demand[k] = 1, f.demand.push_back(k);
+            }
             u32 ni = s.read_u32();
             if (!s.need(usize(ni) * 4)) ni = 0;
             for (u32 q = 0; q < ni; ++q)
@@ -2343,7 +2346,7 @@ struct Filter {
                 }
                 continue;
             }
-            if (!s.empty() && s.size() <= 64 && !(s[0] >= '0' && s[0] <= '9') && std::ranges::all_of(s, id_char))
+            if (!s.empty() && s.size() <= 64 && !(s[0] >= '0' && s[0] <= '9') && std::ranges::all_of(s, is_ident_char))
                 want_name(s);
         }
         f.strings_seen = lx.strings.size();
@@ -2430,6 +2433,7 @@ struct Filter {
         const u32 nsym = f.nsym;
         usize count = 0, room = 0;
         const u8* demand = f.is_demand.empty() ? nullptr : f.is_demand.data();
+        const u32 ndemand = demand ? nsym : 0;
         Vec<Pair<u32, u32>> keep;
         Vec<u32> keep_end(f.parts.size(), 0);
         for (usize pi = 0; pi < f.parts.size() && ok; ++pi) {
@@ -2447,15 +2451,19 @@ struct Filter {
                 keep.push_back({ci, h.at(ci)});
             };
             u32 ai = 0;
-            for (u32 k = 0; k < part.nrec && s.ok; ++k) {
-                if (!recs[k].loaded) {
-                    if (u32 key = recs[k].key; demand && key < nsym && demand[key])
-                        if (u32 ci = u32_at(part.ent + 12 * usize(k) + 8); ci < nchunk) room += h.ntok(ci);
+            const u32 nrec = s.ok ? part.nrec : 0;
+            const u8* ent = part.ent;
+            for (u32 k = 0; k < nrec; ++k) {
+                const LibraryLoad::Rec& rc = recs[k];
+                if (!rc.loaded) {
+                    if (u32 key = rc.key; key < ndemand && demand[key])
+                        if (u32 ci = u32_at(ent + 12 * usize(k) + 8); ci < nchunk) room += h.ntok(ci);
                     continue;
                 }
-                for (; ai < part.nalways && u32_at(part.always + 4 * ai) < recs[k].chunk; ++ai)
+                for (; ai < part.nalways && u32_at(part.always + 4 * ai) < rc.chunk; ++ai)
                     take(u32_at(part.always + 4 * ai));
-                take(recs[k].chunk);
+                take(rc.chunk);
+                if (!s.ok) break;
             }
             for (; ai < part.nalways && s.ok; ++ai) take(u32_at(part.always + 4 * ai));
             keep_end[pi] = u32(keep.size());
@@ -2566,8 +2574,10 @@ bool library_left_out(const void* load, u32 sym) {
 void library_demand_keys(void* load, Vec<u32>& out) {
 
     LibraryLoad& f = *static_cast<LibraryLoad*>(load);
+    const u8* need = f.need.data();
+    out.reserve(out.size() + f.demand.size());
     for (u32 k : f.demand)
-        if (!(f.need[k] & 1)) out.push_back(k);
+        if (!(need[k] & 1)) out.push_back(k);
 }
 
 void mark_in_place(LibraryLoad& f, bool on) {

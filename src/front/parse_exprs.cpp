@@ -19,7 +19,7 @@ Expr* Parser::expression() {
             Expr* l = e;
             Expr* pre = effect_free(e) || effect_free(r) ? nullptr : lvalue_first(l, r->loc);
             if (Expr* u = user_operator("operator,", {l, r}, r->loc)) {
-                e = pre ? comma(pre, u) : u;
+                e = comma(pre, u);
                 continue;
             }
         }
@@ -303,6 +303,7 @@ Expr* Parser::assignment() {
     Expr* r = assignment();
     rhs_first(t1, e1);
     if (cxx() && op == ExprKind::Add && l->ty->is_string()) {
+        Expr* own = nullptr;
         if (is_class_like(r->ty) && !lib_base_type(r->ty))
             if (Expr* u = user_operator("operator+=", {l, r}, loc)) {
                 Expr* c = u;
@@ -310,8 +311,13 @@ Expr* Parser::assignment() {
                 Type* p = c->kind == ExprKind::Call && c->fn->ty->params.size() == c->fn->hidden + 2
                     ? unref(c->fn->ty->params.back()) : nullptr;
                 if (p && p->is_class() && (p->sd == r->ty->sd || is_base_of(p, r->ty, nullptr))) return u;
+                own = u;
             }
-        r = string_arg(r, true, loc, StrArg::Both);
+        Expr* s = string_arg(r, true, loc, StrArg::Both);
+        if (u32 off; own && s == r && r->ty->is_struct() && !r->ty->is_string() && !is_str_view(r->ty)
+            && !sv_offset(r->ty, &off))
+            return own;
+        r = s;
     }
     usize t2 = temps_.size(), e2 = exc_calls_.size();
     Expr* e = compound_assign(op, l, r, loc);
@@ -384,13 +390,14 @@ Type* Parser::ordering_type(int k) {
     return ordering_types_[k];
 }
 
-bool Parser::is_ordering_name(const Token& t) const {
+bool Parser::is_ordering_name(const Token& t, int q) const {
     if (t.kind != Tok::Ident) return false;
     if (!spec_name(t.sym)) {
         need_decl(t.sym);
         return false;
     }
-    return !lookup(t.sym) && (t.sym == S_strong_ordering || t.sym == S_weak_ordering || t.sym == S_partial_ordering);
+    const Entry* e = q == qual_std ? nullptr : q >= 0 ? lookup_in(u32(q), t.sym) : lookup(t.sym);
+    return !e && (t.sym == S_strong_ordering || t.sym == S_weak_ordering || t.sym == S_partial_ordering);
 }
 
 bool Parser::lvalue_behind_comma(const Expr* e) {
@@ -405,7 +412,8 @@ bool Parser::arm_converts_to_class(Expr* x, Type* ct) {
     if (x->ty->kind == TypeKind::Void) return false;
     if (x->ty->is_class() && (x->ty->sd == ct->sd || is_base_of(ct, x->ty, nullptr))) return true;
     if (x->ty->is_class() && has_conversion_to(x, ct)) return true;
-    if (is_function_wrapper(ct) || ct->sd->str_view) return true;
+    if (is_function_wrapper(ct)) return true;
+    if (ct->sd->str_view) return !x->ty->is_class() || x->ty->sd->std_string || string_like_base(x->ty);
     Vec<Func*> ctors;
     for (Func* m : ct->sd->methods)
         if (m->is_ctor) ctors.push_back(m);
@@ -937,7 +945,7 @@ Expr* Parser::finish_cond(Expr* c, Expr* a, Expr* b, const CondSyntax& syntax) {
         auto vaguer = [](const Type* x, const Type* y) {
             return x->kind == y->kind
                 && ((x->kind == TypeKind::Func && x->noproto && !y->noproto)
-                    || (x->kind == TypeKind::Array && x->count < 0 && y->count >= 0));
+                    || (x->kind == TypeKind::Array && (x->count < 0 || x->vla) && y->count >= 0 && !y->vla));
         };
         if (t == a->ty && !null_const(b) && vaguer(a->ty->base, b->ty->base)) t = b->ty;
         if (!null_const(a) && !null_const(b) && (a->ty->const_pointee || b->ty->const_pointee) && !t->const_pointee) t = const_ptr(t->base);
@@ -1246,6 +1254,7 @@ Expr* Parser::three_way(Expr* l, Expr* r, SrcLoc loc, bool written) {
     if (written && cxx() && (l->ty->is_arith() && r->ty->is_arith()) && bad_three_way(l, r, loc))
         return int_lit(0, int_type, loc);
     if (ordering_kind(l->ty) >= 0 && ordering_kind(r->ty) < 0) return l;
+    bool nums = is_number(l->ty) && is_number(r->ty);
     if (l->ty->is_arith() && r->ty->is_arith() && ordering_kind(r->ty) < 0) {
         Type* ct = arith_conv(rvalue(l)->ty, rvalue(r)->ty);
         Var* a = new_temp(ct, loc);
@@ -1267,12 +1276,12 @@ Expr* Parser::three_way(Expr* l, Expr* r, SrcLoc loc, bool written) {
                    ? str_view_compare(ExprKind::Comma, l, r, loc)
                    : nullptr) {
         res = sv;
-    } else if (Expr* u = (is_class_like(l->ty) || is_class_like(r->ty)) && !reversed_best()
+    } else if (Expr* u = !nums && (is_class_like(l->ty) || is_class_like(r->ty)) && !reversed_best()
                    ? user_operator("operator<=>", {l, r}, loc)
                    : nullptr) {
         res = ordering_kind(u->ty) >= 0 || written ? u : cast(u, int_type);
     } else if (Expr* u = ordering_kind(r->ty) >= 0                      ? r
-                         : cxx() && (is_class_like(r->ty) || is_class_like(l->ty)) ? user_operator("operator<=>", {r, l}, loc)
+                         : cxx() && !nums && (is_class_like(r->ty) || is_class_like(l->ty)) ? user_operator("operator<=>", {r, l}, loc)
                                                          : nullptr) {
         res = reversed(u);
     } else if (bool lb = cxx() && lib_base_type(l->ty); lb || (cxx() && lib_base_type(r->ty))) {
@@ -1732,6 +1741,12 @@ Expr* Parser::unary_full() {
                     bool clit_const = type_name_const_ && !cxx();
                     return postfix(finish_compound_literal(t, initializer(), {loc, clit_const, clit_static}));
                 }
+                if (!cxx() && fn_ && t->is_ptr() && has_vla(t->base)) [[unlikely]] {
+                    bool effects = false;
+                    for (Type* a = t->base; a->kind == TypeKind::Array; a = a->base) effects |= has_effects(a->vla);
+                    if (Expr* pre = effects ? freeze_vla_bounds(t, loc) : nullptr)
+                        return comma(pre, finish_cast(t, unary(), loc));
+                }
                 return finish_cast(t, unary(), loc);
             }
             break;
@@ -2119,7 +2134,7 @@ Expr* Parser::finish_alloc_call(Vec<Expr*> args, const AllocCallSyntax& syntax) 
         if (const Entry* he = ok ? lookup(sym_handled) : nullptr; he && he->kind == EntryKind::Func) {
             Expr* r = call(static_cast<Func*>(he->p), {cast(rvalue(args[0]), ulong_type),
                            align ? align : int_lit(0, ulong_type, loc), int_lit(nothrow, bool_type, loc)}, loc);
-            return side_nt ? comma(side_nt, r) : r;
+            return comma(side_nt, r);
         }
     }
     if (is_new && args.size() == 2 && args[1]->ty->is_enum && args[1]->ty->size == 8
@@ -2145,7 +2160,7 @@ Expr* Parser::finish_alloc_call(Vec<Expr*> args, const AllocCallSyntax& syntax) 
         : is_new
         ? cast(rt_call(HookId::rt_alloc, {cast(rvalue(args[0]), long_type)}, loc), ptr(void_type))
         : cast(rt_call("free", {cast(rvalue(args[0]), ptr(void_type))}, loc), void_type);
-    return side ? comma(side, r) : r;
+    return comma(side, r);
 }
 
 Expr* Parser::array_prvalue(Type* ty, Expr* list, SrcLoc loc) {
@@ -2192,6 +2207,8 @@ Expr* Parser::postfix_field(Expr* e, bool arrow) {
 }
 
 Expr* Parser::field_of(Expr* e, u32 off, const Field* fd, bool xv, const SrcLoc* at) {
+    if (e->kind == ExprKind::Cond && !cxx() && !fd->ty->is_scalar()) [[unlikely]]
+        e = materialize(e);
     e = member(e, *fd, off);
     if (at) e->loc = *at;
     e->lv_comma = fd->is_const && fd->ty->kind != TypeKind::Ref;
@@ -2326,6 +2343,9 @@ Expr* Parser::postfix_full(Expr* e) {
                     q = instantiate_class(td, targs);
                 } else if (!q && !global_q) {
                     q = named_base(e->ty, name);
+                    if (Type* lb = q ? nullptr : lib_base_type(e->ty);
+                        lb && interner().name(name) == (lb->is_vector() ? "vector" : "basic_string"))
+                        q = lb;
                 }
                 if (global_q && (!q || (q->is_class() && q->sd != e->ty->sd && !is_base_of(q, e->ty, nullptr))))
                     fatal(loc, "'{}' is not a base of '{}'", String(interner().name(name)),
@@ -2433,6 +2453,14 @@ Expr* Parser::postfix_full(Expr* e) {
                 if (TemplateDef* td = member_templates_of(obj, name, tds, loc)) {
                     Vec<TArg> bound = parse_template_arg_list(td, &tds);
                     bool xobj = std::ranges::all_of(tds, [](const TemplateDef* t) { return t->xobj; });
+                    if (!is(Tok::LParen) && tds.size() == 1 && !xobj) {
+                        Vec<TArg> targs = bound;
+                        Expr* r = fn_template_value(td, targs, true, loc);
+                        if (r->kind == ExprKind::FuncRef && r->fn && r->fn->is_static) {
+                            e = is_pure(obj) ? r : comma(obj, r);
+                            continue;
+                        }
+                    }
                     e = finish_member_template_call(xobj ? e : obj, tds, bound, parse_args(), loc);
                     continue;
                 }
@@ -3876,13 +3904,16 @@ Expr* Parser::var_value(Var* v, SrcLoc loc, i64 entry_value) {
     auto address_of = [&] {
         usize b = pos_ - 1;
         while (b > 0 && toks_[b - 1].kind == Tok::LParen) --b;
-        Tok ob = b > 1 ? toks_[b - 2].kind : Tok::Eof;
-        return b > 0 && toks_[b - 1].kind == Tok::Amp
-            && (b == pos_ - 1 || !((ob >= Tok::Ident && ob <= Tok::StrLit) || ob == Tok::RParen || ob == Tok::RBrack));
+        return b > 0 && b == amp_pos_ && toks_[b - 1].kind == Tok::Amp;
     };
     if (v->header_static == 2 || v->name == sym_placeholder_) [[unlikely]]
         v = var_value_rare(v, loc);
-    if (v->const_init && !address_of()) return folded_const(v, loc);
+    if (v->const_init) {
+        if (!address_of()) return folded_const(v, loc);
+        if (lambdas_.empty() && !v->global && !v->nttp && fn_ && fn_->cls && fn_->cls->is_struct()
+            && fn_->cls->sd->is_closure && !unevaluated() && !in_runtime() && !contains(fn_->locals, v)) [[unlikely]]
+            fatal(loc, "'{}' is not captured", String(interner().name(v->name)));
+    }
     if (in_contract()) [[unlikely]] return contract_var(v, loc);
     Expr* r = use_var(v, loc);
     if (entry_value == ref_nttp_const && r->kind == ExprKind::Var) r->ty = Types::qual(r->ty, r->ty->cv | Type::cv_const);
@@ -4077,7 +4108,7 @@ Expr* Parser::primary_full() {
     usize qual_start = pos_;
     int qns = skip_qualifiers(pre_qualified ? pre_ns : qual_none);
     if (pos_ == qual_start && is(Tok::ColonColon)) next();
-    if (cxx() && peek(1).kind == Tok::LParen && is_ordering_name(peek())) {
+    if (cxx() && peek(1).kind == Tok::LParen && is_ordering_name(peek(), qns)) {
         Type* ot = ordering_named(interner().name(peek().sym));
         next();
         next();
@@ -4086,7 +4117,7 @@ Expr* Parser::primary_full() {
         return cast(rvalue(x), ot);
     }
     if (cxx() && peek(1).kind == Tok::ColonColon && peek(2).kind == Tok::Ident) {
-        Type* ot = is_ordering_name(peek()) ? ordering_named(interner().name(peek().sym)) : nullptr;
+        Type* ot = is_ordering_name(peek(), qns) ? ordering_named(interner().name(peek().sym)) : nullptr;
         if (!ot && peek().kind == Tok::Ident)
             if (Type* a = typedef_named(peek().sym); a && ordering_kind(a) >= 0) ot = a;
         if (ot) {
@@ -4170,7 +4201,8 @@ Expr* Parser::primary_full() {
                     }
             if (!me && cxx() && peek(1).kind == Tok::LParen)
                 if (Expr* r = complex_builtin(m, loc)) return r;
-            if ((own || global) && !skip && peek(1).kind == Tok::LParen)
+            bool mm = global && (m == "fmin" || m == "fmax");
+            if ((own || global) && !mm && !skip && peek(1).kind == Tok::LParen)
                 if (Func* rf = runtime_func(m)) {
                     ++pos_;
                     return fn_ref(rf, loc);
@@ -4181,10 +4213,11 @@ Expr* Parser::primary_full() {
             } else if ((me && (me->kind == EntryKind::Func || (cxx() && me->kind == EntryKind::Template && me->depth == 0 && rt_plain(me))))
                        || own || by_name) {
                 rename_here(peek(), mapped);
-                if (global && me) qns = qual_std;
+                if (global && me && !mm) qns = qual_std;
                 else if (global && peek(1).kind == Tok::LParen && builtin_name(mapped)) {
                     builtin_std_ = true;
                     if (Expr* b = builtin_call(m, loc)) return b;
+                    if (mm) qns = qual_std;
                 }
             }
         }
@@ -4509,8 +4542,7 @@ Expr* Parser::primary_full() {
         auto adl_own = [&] {
             return !qualified && is_cmath_name(name) && any_of(trial(), [&](const Expr* x) {
                 Type* t = unref(x->ty);
-                const Entry* f =
-                    t->is_class() && t->sd && t->sd->user_class && t->sd->ns ? lookup_in(t->sd->ns, id.sym) : nullptr;
+                const Entry* f = t->is_class() && t->sd && t->sd->ns ? lookup_in(t->sd->ns, id.sym) : nullptr;
                 if (f && f->kind == EntryKind::Template && !static_cast<TemplateDef*>(f->p)->is_class) return true;
                 Func* g0 = f && f->kind == EntryKind::Func ? static_cast<Func*>(f->p) : nullptr;
                 for (Func* g = g0; g; g = g->next_overload)
@@ -4649,6 +4681,9 @@ Expr* Parser::primary_full() {
         }
         if (!is(Tok::LParen)) return fn_template_value(static_cast<TemplateDef*>(e->p), targs, has_explicit, loc);
         auto args = parse_args();
+        if (in_pattern_ && (is(Tok::Comma) || is(Tok::Gt) || is(Tok::Shr)) && dependent_var_
+            && any_of(args, [&](const Expr* a) { return a->kind == ExprKind::Var && a->var == dependent_var_; }))
+            return dependent_value_ref(loc);
         adl_ = adl;
         adl_sym_ = id.sym;
         return call_overload_set(e, args, has_explicit ? &targs : nullptr, loc);
@@ -4897,7 +4932,7 @@ Expr* Parser::primary_full() {
     }
     if (name == "NULL" || name == "RTLD_DEFAULT") return int_lit(0, ptr(void_type), loc);
     if (name == "MB_CUR_MAX") return rt_call(HookId::rt_mb_cur_max, {}, loc);
-    if (name == "MAP_FAILED") return int_lit(-1, ptr(void_type), loc);
+    if (name == "MAP_FAILED" || name == "RTLD_NEXT") return int_lit(-1, ptr(void_type), loc);
     if (name == "SEM_FAILED") return cxx() ? int_lit(0, long_type, loc) : int_lit(0, ptr(void_type), loc);
     if (!cxx() && (name == "I" || name == "_Complex_I" || name == "_Imaginary_I")) return cplx_const(0, 1, true, loc);
     if (name == "SIG_DFL" || name == "SIG_IGN" || name == "SIG_ERR")
@@ -5204,7 +5239,7 @@ Expr* Parser::finish_named_cast(StringView name, Type* ty, Expr* v, SrcLoc loc) 
         Var* tmp = owned_temp(ty, loc);
         Vec<Expr*> args{v};
         Expr* init = vector_init(tmp, args, nullptr, loc);
-        return init ? comma(init, var_ref(tmp, loc)) : var_ref(tmp, loc);
+        return comma(init, var_ref(tmp, loc));
     }
     if (name == "static_cast" && cxx() && ty->kind == TypeKind::Array) {
         Expr* list = mk(ExprKind::InitList, void_type, loc);
@@ -5294,7 +5329,7 @@ Expr* Parser::finish_named_cast(StringView name, Type* ty, Expr* v, SrcLoc loc) 
     if (name == "reinterpret_cast" && cxx() && ty->kind == TypeKind::Ref && v->is_lvalue()
         && (v->ty->is_class() || ty->base->is_class()) && !v->bit_width)
         return deref(cast(cast(addr_of(v), ptr(void_type)), ptr(qual(ty->base, ty->pcv))), loc);
-    if (name == "reinterpret_cast" && cxx() && ty->is_ptr() && v->ty->is_ptr() && !ty->mem_of && ty->base->is_class())
+    if (name == "reinterpret_cast" && cxx() && ty->is_ptr() && v->ty->is_ptr() && !ty->mem_of && ty->base->is_struct())
         return cast(cast(rvalue(v), ptr(void_type)), ty);
     return explicit_cast(v, ty);
 }
@@ -5374,7 +5409,7 @@ Expr* Parser::finish_decay_copy(Expr* e, SrcLoc loc) {
         Var* tmp = owned_temp(ty, loc);
         Vec<Expr*> args{e};
         Expr* init = ty->is_string() ? assign(var_ref(tmp, loc), e) : vector_init(tmp, args, nullptr, loc);
-        return init ? comma(init, var_ref(tmp, loc)) : var_ref(tmp, loc);
+        return comma(init, var_ref(tmp, loc));
     }
     Var* tmp = prvalue_temp(ty, loc);
     Vec<Expr*> args{e};
@@ -5516,8 +5551,10 @@ Expr* Parser::downcast(Expr* v, Type* ty, SrcLoc loc) {
     u32 off = 0;
     Type* d = ty->kind == TypeKind::Ref || ty->kind == TypeKind::Ptr ? ty->base : nullptr;
     Type* b = ty->kind == TypeKind::Ref ? v->ty : (v->ty->kind == TypeKind::Ptr ? v->ty->base : nullptr);
-    if (!d || !b || !d->is_struct() || !b->is_struct() || d->sd == b->sd || !is_base_of(b, d, &off)) return nullptr;
-    check_base_access(b, d, v->loc);
+    if (!d || !b || !d->is_struct() || !b->is_struct() || d->sd == b->sd
+        || !(is_base_of(b, d, &off) || lib_base_of(b, d, &off)))
+        return nullptr;
+    if (b->is_class()) check_base_access(b, d, v->loc);
     if (off || ty->rref) {
         if (ty->kind == TypeKind::Ref && v->is_lvalue()) {
             Expr* p = cast(
@@ -5613,7 +5650,7 @@ Expr* Parser::gcc_builtin(StringView name, SrcLoc loc) {
         auto a = call_args();
         if (a.size() != 1 || const_int(a[0]) != 0)
             fatal(loc, "{}: only level 0 is supported", name);
-        return cast(asm_expr(name.ends_with("frame_address") ? AsmOp::StackPtr : AsmOp::ReturnAddr, 0, {}, loc),
+        return cast(asm_expr(name.ends_with("frame_address") ? AsmOp::FrameAddr : AsmOp::ReturnAddr, 0, {}, loc),
                     ptr(void_type));
     }
     if (name == "__builtin_setjmp" || name == "__builtin_longjmp") fatal_unsupported(loc, Unsupported::builtin_setjmp);

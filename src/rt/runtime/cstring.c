@@ -313,7 +313,9 @@ struct __locale_struct __ftl_c_locale;
 locale_t __ftl_cur_locale = (locale_t)-1L;
 locale_t newlocale(int mask, const char* loc, locale_t base) {
   (void)mask, (void)base;
-  return !*loc || !strcmp(loc, "C") || !strcmp(loc, "POSIX") ? &__ftl_c_locale : 0;
+  if (!*loc || (loc[0] == 'C' && (!loc[1] || loc[1] == '.')) || !strcmp(loc, "POSIX")) return &__ftl_c_locale;
+  errno = 2;
+  return 0;
 }
 locale_t duplocale(locale_t l) { return l == (locale_t)-1L ? &__ftl_c_locale : l; }
 void freelocale(locale_t l) { (void)l; }
@@ -664,17 +666,18 @@ char* strsignal(int sig) {
   return buf;
 }
 #if defined(__APPLE__)
-int getpagesize(void) { return 16384; }
+int __ftl_page_size(void) { return 16384; }
 #elif defined(__aarch64__) && defined(__linux__)
 unsigned long __ftl_auxval(unsigned long type);
-int getpagesize(void) {
+int __ftl_page_size(void) {
   static int n;
   if (!n) n = (int)__ftl_auxval(6);
   return n ? n : 4096;
 }
 #else
-int getpagesize(void) { return 4096; }
+int __ftl_page_size(void) { return 4096; }
 #endif
+int getpagesize(void) { return __ftl_page_size(); }
 long getrandom(void* p, unsigned long n, unsigned flags);
 __attribute__((pure)) unsigned long strnlen(const char* s, unsigned long n) {
   const char* e = (const char*)memchr(s, 0, n);
@@ -718,14 +721,28 @@ int strncasecmp(const char* a, const char* b, unsigned long n) {
   }
   return 0;
 }
+static char* __ftl_casestr_linear(const char* h, const char* n, unsigned long k) {
+  unsigned long hn = 0, hh = 0, pw = 1, B = 0x100000001b3UL;
+  for (unsigned long i = 0; i < k; i++) {
+    if (!h[i]) return 0;
+    hn = hn * B + tolower((unsigned char)n[i]), hh = hh * B + tolower((unsigned char)h[i]), pw *= B;
+  }
+  for (;; h++) {
+    if (hh == hn && !strncasecmp(h, n, k)) return (char*)h;
+    if (!h[k]) return 0;
+    hh = hh * B + tolower((unsigned char)h[k]) - pw * tolower((unsigned char)h[0]);
+  }
+}
 char* strcasestr(const char* h, const char* n) {
   unsigned long k = strlen(n);
   if (!k) return (char*)h;
   char first[3] = {(char)tolower((unsigned char)n[0]), (char)toupper((unsigned char)n[0]), 0};
-  for (;; h++) {
+  const char* h0 = h;
+  for (unsigned long work = 0;; h++) {
     h += __ftl_span(h, first, 0);
     if (!*h) return 0;
     if (!strncasecmp(h, n, k)) return (char*)h;
+    if ((work += k) > 256 * (unsigned long)(h - h0) + 1048576) return __ftl_casestr_linear(h + 1, n, k);
   }
 }
 int strcoll(const char* a, const char* b) { return strcmp(a, b); }
@@ -745,8 +762,8 @@ char* strerror_r(int e, char* buf, unsigned long n) {
 #else
 int strerror_r(int e, char* buf, unsigned long n) {
   char* m = strerror(e);
-  strlcpy(buf, m, n);
-  return m == __ftl_strerror_buf ? 22 : strlen(m) >= n ? 34 : 0;
+  unsigned long len = strlcpy(buf, m, n);
+  return m == __ftl_strerror_buf ? 22 : len >= n ? 34 : 0;
 }
 char* __ftl_strerror_gnu(int e, char* buf, unsigned long n) {
   char* m = strerror(e);
@@ -779,12 +796,28 @@ const char* strerrorname_np(int e) {
   };
   return e >= 0 && e < 134 ? name[e] : 0;
 }
-static void* __ftl_aligned(unsigned long al, unsigned long n) {
+void* __ftl_aligned(unsigned long al, unsigned long n) {
   if (al <= 16) return malloc(n);
   if (n > 0x7fffffffffffUL || al > 0x7fffffffffffUL) { errno = 12; return 0; }
   unsigned long r = (n + al - 1) & ~(al - 1);
   if (r <= 1024 && al <= 1024) return malloc(r ? r : al);
   char* p = (char*)malloc(n + al + 16 > 1040 ? n + al + 16 : 1040);
+  if (!p) return 0;
+  char* q = (char*)(((unsigned long)p + 16 + al - 1) & ~(al - 1));
+  *(long*)(q - 16) = (long)(q - p) | (254L << 48);
+  *(long*)(q - 8) = __FTL_TAG(q);
+  return q;
+}
+void* __ftl_um_aligned(unsigned long al, unsigned long n) {
+  if (al <= 16) return malloc(n);
+  if (n > 0x7fffffffffffUL || al > 0x7fffffffffffUL) { errno = 12; return 0; }
+  unsigned long r = (n + al - 1) & ~(al - 1);
+  void* u = malloc(r ? r : al);
+  if (!((unsigned long)u & (al - 1))) return u;
+  free(u);
+  char* p = (char*)__ftl_malloc_slow(r <= 1024 && al <= 1024 ? (r ? r : al) : n + al + 16 > 1040 ? n + al + 16 : 1040);
+  __ftl_last_block_zeroed = 0;
+  if (r <= 1024 && al <= 1024) return p;
   if (!p) return 0;
   char* q = (char*)(((unsigned long)p + 16 + al - 1) & ~(al - 1));
   *(long*)(q - 16) = (long)(q - p) | (254L << 48);
@@ -800,6 +833,11 @@ void free_aligned_sized(void* p, unsigned long al, unsigned long n) { (void)al, 
 unsigned long memalignment(const void* p) { return (unsigned long)p & -(unsigned long)p; }
 void* __ftl_alloc_aligned(unsigned long al, unsigned long n) {
   void* p = __ftl_aligned(al, n);
+  if (!p) __ftl_out_of_memory();
+  return p;
+}
+void* __ftl_um_alloc_aligned(unsigned long al, unsigned long n) {
+  void* p = aligned_alloc(al, n);
   if (!p) __ftl_out_of_memory();
   return p;
 }
@@ -1229,13 +1267,11 @@ static void __ftl_msort2(char* a, char* tmp, unsigned long n, unsigned long sz,
   for (unsigned long lo = 0; lo < n; lo += 8) {
     char *r = a + lo * sz, *e = a + (lo + 8 < n ? lo + 8 : n) * sz;
     for (char* p = r + sz; p < e; p += sz) {
-      char* q = p;
-      if (cmp(q - sz, p) <= 0) continue;
+      char* q = p - sz;
+      if (cmp(q, p) <= 0) continue;
+      while (q > r && cmp(q - sz, p) > 0) q -= sz;
       __ftl_qmove(tmp, p, sz);
-      do {
-        __ftl_qmove(q, q - sz, sz);
-        q -= sz;
-      } while (q > r && cmp(q - sz, tmp) > 0);
+      for (char* m = p; m > q; m -= sz) __ftl_qmove(m, m - sz, sz);
       __ftl_qmove(q, tmp, sz);
     }
   }
@@ -1258,13 +1294,11 @@ static void __ftl_msort3(char* a, char* tmp, unsigned long n, unsigned long sz,
   for (unsigned long lo = 0; lo < n; lo += 8) {
     char *r = a + lo * sz, *e = a + (lo + 8 < n ? lo + 8 : n) * sz;
     for (char* p = r + sz; p < e; p += sz) {
-      char* q = p;
-      if (cmp(q - sz, p, arg) <= 0) continue;
+      char* q = p - sz;
+      if (cmp(q, p, arg) <= 0) continue;
+      while (q > r && cmp(q - sz, p, arg) > 0) q -= sz;
       __ftl_qmove(tmp, p, sz);
-      do {
-        __ftl_qmove(q, q - sz, sz);
-        q -= sz;
-      } while (q > r && cmp(q - sz, tmp, arg) > 0);
+      for (char* m = p; m > q; m -= sz) __ftl_qmove(m, m - sz, sz);
       __ftl_qmove(q, tmp, sz);
     }
   }

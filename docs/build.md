@@ -36,16 +36,20 @@ Targets: `x64-linux`, `a64-linux`, `a64-macos`, `x64-windows`, `wasm64-wasi`, `w
 ```sh
 defines="-DFTL_ARCH_A64 -DFTL_OS_LINUX"; target=a64-linux; gen=build/gen/$target
 build/mkembed src $gen $target
-build/stage2 $flags $defines -Isrc -I$gen src/tools/mkimage.cpp -o build/mkimage-$target
+build/stage2 -std=c++23 -O3 $defines -Isrc -I$gen src/tools/mkimage.cpp -o build/mkimage-$target
 build/mkimage-$target $gen/libimage.bin $gen/libimage_embed.cpp
 build/stage2 $flags $defines -Isrc -I$gen src/unity.cpp -static -o build/cross-$target   # a cross compiler
 mkdir -p build/$target
 build/cross-$target $flags $defines -fsigned-char -Isrc -I$gen src/unity.cpp -o build/$target/ftlc   # runs there
 ```
 
-`-fsigned-char` is needed for a compiler that runs on arm64 Linux.
+`-fsigned-char` is needed for a compiler that runs on arm64 Linux: `build/a64-linux/ftlc` is `ftlc-a64-linux` of
+`checksums.txt`. With `target=a64-macos` (`-DFTL_ARCH_A64 -DFTL_OS_MACOS`, no `-fsigned-char`),
+`build/a64-macos/ftlc` is `ftlc-a64-macos` of `checksums.txt`. The other cross compilers take
+`-DFTL_ARCH_X64 -DFTL_OS_WINDOWS` (`x64-windows`), `-DFTL_ARCH_WASM64 -DFTL_OS_WASI` (`wasm64-wasi`) and
+`-DFTL_ARCH_WASM32 -DFTL_OS_WASI` (`wasm32-wasi`).
 
-For `x64-windows`, use `-DFTL_ARCH_X64 -DFTL_OS_WINDOWS`, name the output `build/x64-windows/ftlc.exe`, and copy
-`src/os/windows/include` to `build/x64-windows/include` (where `ftlc.exe` finds `<windows.h>`). Build from a checkout
-with LF line endings (`git -c core.autocrlf=false clone`): with CRLF, `mkimage` stops with "lib_source_hash does
-not match the embedded sources".
+For `x64-windows`, name the output `build/x64-windows/ftlc.exe` and copy `src/os/windows/include` to
+`build/x64-windows/include` (where `ftlc.exe` finds `<windows.h>`). Build from a checkout with LF line endings
+(`git -c core.autocrlf=false clone`): with CRLF, `mkimage` stops with "lib_source_hash does not match the embedded
+sources".

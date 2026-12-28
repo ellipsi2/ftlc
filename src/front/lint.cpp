@@ -51,7 +51,11 @@ void Parser::check_scoped_enum_compare(ExprKind op, Type* l, Type* r, SrcLoc loc
 void Parser::check_enum_conv(Expr* e, Type* to) {
     Type* t = Types::unqual(to);
     const EnumDef* d = cxx() && e->kind != ExprKind::InitList ? enum_def(t) : nullptr;
-    if (!d || d->key.empty() || d->anon || in_template_code()) return;
+    if (!d || d->key.empty() || d->anon) return;
+    if (in_template_code()
+        && (in_pattern_ || class_inst_depth_ || !fn_ || !fn_->inst_depth || in_runtime() || soft_depth > 0
+            || !((e->kind == ExprKind::Int && !e->var) || e->kind == ExprKind::Float)))
+        return;
     Type* f = Types::unqual(e->ty);
     if (f == t || !(f->is_arith() || f->is_enum)) return;
     diag_kind(DiagKind::FailedConversion, {{DiagEntity::Type, f}, {DiagEntity::Type, t}});
@@ -369,6 +373,9 @@ bool Parser::c_compatible(const Type* a, const Type* b, int depth) {
         if (tb->is_class() && fb->is_class() && tb->sd && fb->sd) {
             if (tb->sd != fb->sd) complete_lazy(fb);
             if (tb->sd != fb->sd && !is_base_of(tb, fb, nullptr)) how = "cannot convert '%s' to '%s'";
+        } else if (cxx() && (tb->is_owning() || fb->is_owning()) && fb->kind != TypeKind::Array && !same_type(tb, fb)) {
+            if (fb->is_class() && fb->sd) complete_lazy(fb);
+            if (!lib_base_of(tb, fb) && !(fb->is_class() && is_base_of(tb, fb, nullptr))) how = "cannot convert '%s' to '%s'";
         } else if (tb->is_arith() && fb->is_arith() && !tb->is_enum && !fb->is_enum && !same_type(tb, fb)
                    && !(tb->mem_of && fb->mem_of && similar_ptr(ptr(f->base), to))) {
             how = "cannot convert '%s' to '%s'";
@@ -477,11 +484,11 @@ Type* Parser::declarator(DeclSpec& ds, u32* name, Vec<Var*>* params, bool direct
     }
     declarator_packed_ = ds.packed;
     if (is_ident(S___ftl_packed_field)) next(), declarator_packed_ = true;
-    static const u32 sym_decl_align = interner().intern("__ftl_decl_align"), sym_cleanup = interner().intern("__ftl_cleanup");
+    static const u32 sym_decl_align = interner().intern("__ftl_decl_align");
     if (ds.spec_align != ~0u) ds.align = exchange(ds.spec_align, ~0u);
     if (ds.own_cleanup) ds.cleanup = ds.spec_cleanup, ds.own_cleanup = false;
-    for (; peek().kind == Tok::Ident && peek(1).kind == Tok::LParen && (peek().sym == sym_cleanup || peek().sym == sym_decl_align);) {
-        if (peek().sym == sym_cleanup) {
+    for (; peek().kind == Tok::Ident && peek(1).kind == Tok::LParen && (peek().sym == S___ftl_cleanup || peek().sym == sym_decl_align);) {
+        if (peek().sym == S___ftl_cleanup) {
             if (!ds.own_cleanup) ds.spec_cleanup = ds.cleanup, ds.own_cleanup = true;
             ds.cleanup = cleanup_marker();
             continue;
@@ -1578,8 +1585,7 @@ void Parser::bounds_loop_begin(const Stmt* s) {
 
 void Parser::bounds_loop_end() {
     usize li = bounds_loops_.size() - 1;
-    BoundsLoop L = bounds_loops_.back();
-    bounds_loops_.pop_back();
+    BoundsLoop L = take_back(bounds_loops_);
     usize h0 = bounds_hits_.size();
     while (h0 > 0 && bounds_hits_[h0 - 1].loop == li) --h0;
     if (h0 == bounds_hits_.size()) return;

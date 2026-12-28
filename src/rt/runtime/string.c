@@ -9,6 +9,9 @@ int __builtin_is_constant_evaluated(void);
 static inline long __ftl_str_usable_for(char* p, long c) {
   return c <= 1024 && !__builtin_is_constant_evaluated() ? (c + 15) & ~15L : __ftl_str_usable(p);
 }
+long __ftl_um_str_usable_for(char* p, long c) {
+  return __builtin_is_constant_evaluated() ? __ftl_str_usable(p) : c;
+}
 void __ftl_str_reserve(struct __ftl_string* s, long need) {
   long cap = __ftl_scap(s);
   if (need <= cap) return;
@@ -265,11 +268,9 @@ void __ftl_str_shrink(struct __ftl_string* s) {
     s->cap = __ftl_str_usable_for(q, n + 1) | (long)0x8000000000000000UL;
     return;
   }
-  char b[24];
-  memcpy(b, p, (unsigned long)n);
-  free(p);
   __ftl_sinit(s);
-  memcpy((char*)s, b, (unsigned long)n);
+  memcpy((char*)s, p, (unsigned long)n);
+  free(p);
   __ftl_ssetlen(s, n);
 }
 const char* __ftl_str_cstr(struct __ftl_string* s) { return __ftl_sdata(s); }

@@ -316,10 +316,15 @@ bool TaskQueue::take() {
     return true;
 }
 void TaskQueue::help() {
+    bool spun = false;
     for (;;) {
-        if (take()) continue;
+        if (take()) {
+            spun = false;
+            continue;
+        }
         if (pending_.load(std::memory_order_acquire) == 0) return;
-        if (spinning_.fetch_add(1, std::memory_order_acq_rel) < 2) {
+        if (!spun && spinning_.fetch_add(1, std::memory_order_acq_rel) < 2) {
+            spun = true;
             for (int k = 0;
                  k < 4000 && next_.load(std::memory_order_acquire) >= published_.load(std::memory_order_acquire)
                  && pending_.load(std::memory_order_acquire) != 0;
@@ -328,7 +333,7 @@ void TaskQueue::help() {
             spinning_.fetch_sub(1, std::memory_order_acq_rel);
             continue;
         }
-        spinning_.fetch_sub(1, std::memory_order_acq_rel);
+        if (!spun) spinning_.fetch_sub(1, std::memory_order_acq_rel);
         std::unique_lock<Mutex> lock(mu_);
         sleeping_.fetch_add(1, std::memory_order_seq_cst);
         queued_.wait(lock, [&] {
@@ -574,7 +579,8 @@ bool read_fd(int fd, String& out, bool any_kind) {
     bool ok = ::fstat(fd, &st) == 0 && (any_kind || S_ISREG(st.st_mode)) && !S_ISDIR(st.st_mode);
     if (!ok && st.st_mode) errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
     out.clear();
-    if (ok) out.resize(S_ISREG(st.st_mode) ? usize(st.st_size) + 1 : 0);
+    if (ok)
+        out.resize_and_overwrite(S_ISREG(st.st_mode) ? usize(st.st_size) + 1 : 0, [](char*, usize m) { return m; });
     usize n = 0;
     while (ok) {
         if (n == out.size()) out.resize(n + 16384);
